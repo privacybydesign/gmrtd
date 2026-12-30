@@ -2,8 +2,6 @@ package cms
 
 import (
 	"crypto"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rsa"
 	"encoding/asn1"
 	"errors"
@@ -324,7 +322,7 @@ func TestVerifyECDSASignatureDecodePublicKeyError(t *testing.T) {
 
 	wantErr := errors.New("decode public key failed")
 
-	decodeECDSAPublicKeyFn = func(pubKeyInfo []byte) (*ecdsa.PublicKey, error) {
+	decodeECDSAPublicKeyFn = func(pubKeyInfo []byte) (*ecPublicKey, error) {
 		return nil, wantErr
 	}
 
@@ -343,11 +341,10 @@ func TestVerifyECDSASignatureParseSignatureError(t *testing.T) {
 		decodeECDSAPublicKeyFn = origDecode
 	}()
 
-	decodeECDSAPublicKeyFn = func(pubKeyInfo []byte) (*ecdsa.PublicKey, error) {
-		return &ecdsa.PublicKey{
-			Curve: elliptic.P256(),
-			X:     big.NewInt(1),
-			Y:     big.NewInt(1),
+	decodeECDSAPublicKeyFn = func(pubKeyInfo []byte) (*ecPublicKey, error) {
+		return &ecPublicKey{
+			curve: cryptoutils.P256(),
+			point: &cryptoutils.EcPoint{X: big.NewInt(1), Y: big.NewInt(1)},
 		}, nil
 	}
 
@@ -453,7 +450,7 @@ func TestVerifyRSAPKCS1SignatureCryptoHashOidToAlgErrorDoesNotCallVerifier(t *te
 		return 0, wantErr
 	}
 
-	rsaVerifyPKCS1v15Fn = func(pub *rsa.PublicKey, hash crypto.Hash, digest []byte, sig []byte) error {
+	rsaVerifyPKCS1v15Fn = func(pub *rsa.PublicKey, hash crypto.Hash, digest, sig []byte) error {
 		t.Fatal("rsaVerifyPKCS1v15Fn should not be called when hash OID conversion fails")
 		return nil
 	}
@@ -486,6 +483,7 @@ func TestVerifyRSAPSSSignatureDecodeRSAPublicKeyError(t *testing.T) {
 		asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1},
 		[]byte("digest"),
 		[]byte("sig"),
+		nil,
 	)
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -520,6 +518,7 @@ func TestVerifyRSAPSSSignatureCryptoHashOidToAlgError(t *testing.T) {
 		digestAlg,
 		[]byte("digest"),
 		[]byte("sig"),
+		nil,
 	)
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -549,7 +548,7 @@ func TestVerifyRSAPSSSignatureCryptoHashOidToAlgErrorDoesNotCallVerifier(t *test
 		return 0, wantErr
 	}
 
-	rsaVerifyPSSFn = func(pub *rsa.PublicKey, hash crypto.Hash, digest []byte, sig []byte, opts *rsa.PSSOptions) error {
+	rsaVerifyPSSFn = func(pub *rsa.PublicKey, hash crypto.Hash, digest, sig []byte, opts *rsa.PSSOptions) error {
 		t.Fatal("rsaVerifyPSSFn should not be called when hash OID conversion fails")
 		return nil
 	}
@@ -559,6 +558,7 @@ func TestVerifyRSAPSSSignatureCryptoHashOidToAlgErrorDoesNotCallVerifier(t *test
 		asn1.ObjectIdentifier{9, 9, 9},
 		[]byte("digest"),
 		[]byte("sig"),
+		nil,
 	)
 	if err == nil {
 		t.Fatal("expected error, got nil")

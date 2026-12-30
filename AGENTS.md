@@ -33,9 +33,16 @@ make tidy modverify  # go.mod hygiene
 ```
 
 For a single package during iteration, plain `go test ./<pkg>/...` and
-`go build ./...` are fine. `go vet ./...` and `gofmt -l <files>` must be
-clean before considering a change done — CI (`go.yml`) runs
-`go test -race ./...` and expects `go build -v ./...` to succeed.
+`go build ./...` are fine. `go vet ./...`, `gofmt -l <files>` and
+`staticcheck ./...` must be clean before considering a change done — CI
+(`lint.yml`) fails on any of them, and `go.yml` runs `go test -race ./...`
+and expects `go build -v ./...` to succeed.
+
+staticcheck's SA1019 check is what keeps deprecated APIs out, above all the
+arithmetic of `crypto/elliptic` and the `X`/`Y` fields of `ecdsa.PublicKey`:
+use `cryptoutils.Curve` instead, in tests too. A `//lint:ignore` directive
+must give its reason, and is for a test whose subject is the deprecated API
+itself (see `internal/primecurve/elliptic_test.go`).
 
 Building the whole module on a clean machine needs `libpcsclite-dev` (see
 `go.yml`) because of the PC/SC (`reader`) and mobile packages; the core
@@ -51,7 +58,7 @@ Go version: 1.26.10+ (see `go.mod`, `go-version-file: go.mod` in CI).
 nightly against `FuzzXxx` targets in every package that consumes untrusted
 bytes (`tlv`, `mrz`, `cms`, `iso7816`, `cryptoutils`, `document` and its
 `iso19794`/`iso39794` subpackages, `bac`, `pace`, `chipauth`, `activeauth`,
-`verifier`), one `<pkg>/fuzz_test.go` per package, separate from the
+`verifier`, `internal/primecurve`, `compromisedkeys`), one `<pkg>/fuzz_test.go` per package, separate from the
 hand-written `_test.go` files. It's informational-only (doesn't
 gate PRs) since each target needs real wall-clock time.
 
@@ -88,7 +95,10 @@ Low-level → high-level:
 | `bac`, `pace`, `chipauth`, `activeauth` | ICAO access-control and authentication protocols |
 | `document` | LDS data structures: EF.COM/EF.SOD/CardAccess/CardSecurity/EF.DIR, DG1–DG16, CBOR (de)serialisation |
 | `passiveauth`, `verifier` | SOD-based passive authentication; offline verification from a serialised document |
-| `cryptoutils` | Crypto primitives shared across the above |
+| `compromisedkeys` | Keys known to be compromised: the built-in list, with sources and verification, and the close-primes test; used by `passiveauth` |
+| `cryptoutils` | Crypto primitives shared across the above, including `Curve`, the elliptic curves the protocols run on |
+| `internal/primecurve` | The Brainpool (RFC 5639) and NIST P-192 elliptic curves, which the standard library lacks |
+| `internal/nistcurve` | NIST P-224 to P-521 with the same operations, on `filippo.io/nistec` and `crypto/ecdsa` |
 | `htmlreport` | Renders the HTML report used by the demo apps |
 | `reader` | Orchestrates a full read over a transceiver (PC/SC, mobile, etc.) |
 | `mobile` | `gomobile`-bound facade for iOS/Android |

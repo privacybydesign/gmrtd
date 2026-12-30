@@ -1,3 +1,5 @@
+// Package iso39794 parses ISO/IEC 39794-5 face image data, the extensible successor to
+// ISO/IEC 19794-5 used in DG2 of newer eMRTDs.
 package iso39794
 
 import (
@@ -14,16 +16,11 @@ import (
 
 // TODO - review use of GenericBlockType(placeholder) / asn1.RawValue / asn1.RawContent
 
+// ProcessISO39794p5 parses an ISO/IEC 39794-5 face image data block. The ICAO profile
+// specifies one representation. For compatibility the reader also accepts multiple
+// representations in file order, provided each contains a recognised image.
 func ProcessISO39794p5(data []byte) (*ISO39794_5_AP, error) {
 	var ap ISO39794_5_AP
-
-	/*
-		{
-			// TLV debug
-			nodes, _ := tlv.Decode(data)
-			log.Printf("TLV:\n\n%s\n\n", nodes.String())
-		}
-	*/
 
 	var err error
 
@@ -34,22 +31,21 @@ func ProcessISO39794p5(data []byte) (*ISO39794_5_AP, error) {
 		return nil, fmt.Errorf("[processISO39794_5_AP] asn1 parsing error: %w", err)
 	}
 
-	// check we have a valid image
-	{
-		if len(ap.FaceImageDataBlock.RepresentationBlocks) != 1 {
-			return nil, fmt.Errorf("[processISO39794_5_AP] Expected 1 RepresentationBlocks (act:%1d)", len(ap.FaceImageDataBlock.RepresentationBlocks))
-		}
-
-		var imageBytes []byte = ap.FaceImageDataBlock.RepresentationBlocks[0].ImageRepresentation.Base.ImageRepresentation2DBlock.RepresentationData2D
-
+	blocks := ap.FaceImageDataBlock.RepresentationBlocks
+	if len(blocks) == 0 {
+		return nil, fmt.Errorf("[processISO39794_5_AP] missing representation block")
+	}
+	for i := range blocks {
+		imageBytes := blocks[i].ImageRepresentation.Base.ImageRepresentation2DBlock.RepresentationData2D
 		if !utils.IsImage(imageBytes) {
-			return nil, fmt.Errorf("[processISO39794_5_AP] Unknown image type [prefixBytes:%x]", utils.SafePrefix(imageBytes, 10))
+			return nil, fmt.Errorf("[processISO39794_5_AP] Unknown image type in representation %d [prefixBytes:%x]", i+1, utils.SafePrefix(imageBytes, 10))
 		}
 	}
 
 	return &ap, nil
 }
 
+// Images returns a copy of the encoded image data of each representation block.
 func (ap ISO39794_5_AP) Images() [][]byte {
 	var out [][]byte = make([][]byte, 0)
 
@@ -98,6 +94,7 @@ type DateTimeBlockType struct {
 	Millisecond int `asn1:"tag:6,optional" json:"millisecond"`
 }
 
+// ISO39794_5_AP is a parsed ISO/IEC 39794-5 face image data block.
 type ISO39794_5_AP struct {
 	FaceImageDataBlock FaceImageDataBlockType `asn1:"application,tag:5" json:"faceImageDataBlock"`
 }
@@ -253,6 +250,7 @@ CertificationIdBlocks ::= SEQUENCE OF CertificationIdBlock
 */
 type CertificationIdBlockType RegistryIdBlockType
 
+// CertificationIdBlocksType holds the capture device's certification identifier.
 type CertificationIdBlocksType struct {
 	CertificationIdBlock CertificationIdBlockType `json:"certificationIdBlock"`
 }
@@ -269,6 +267,7 @@ type CaptureDeviceBlockType struct {
 	CertificationIdBlocks CertificationIdBlocksType `asn1:"tag:1,optional" json:"certificationIdBlocks"`
 }
 
+// GenericBlockType holds an ASN.1 block kept as raw bytes rather than parsed.
 type GenericBlockType struct {
 	Raw asn1.RawContent `json:"raw"`
 }

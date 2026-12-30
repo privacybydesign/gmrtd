@@ -13,7 +13,6 @@ import (
 
 	"github.com/gmrtd/gmrtd/oid"
 	"github.com/gmrtd/gmrtd/utils"
-	"github.com/osanderson/brainpool"
 )
 
 func TestEcDhSharedSecretKeepsLeadingZeroBytes(t *testing.T) {
@@ -516,31 +515,31 @@ func TestKeyGeneratorEc(t *testing.T) {
 			keySizeBits: 521,
 		},
 		{
-			ec:          brainpool.P160r1(),
+			ec:          BrainpoolP160r1().Elliptic(),
 			keySizeBits: 160,
 		},
 		{
-			ec:          brainpool.P192r1(),
+			ec:          BrainpoolP192r1().Elliptic(),
 			keySizeBits: 192,
 		},
 		{
-			ec:          brainpool.P224r1(),
+			ec:          BrainpoolP224r1().Elliptic(),
 			keySizeBits: 224,
 		},
 		{
-			ec:          brainpool.P256r1(),
+			ec:          BrainpoolP256r1().Elliptic(),
 			keySizeBits: 256,
 		},
 		{
-			ec:          brainpool.P320r1(),
+			ec:          BrainpoolP320r1().Elliptic(),
 			keySizeBits: 320,
 		},
 		{
-			ec:          brainpool.P384r1(),
+			ec:          BrainpoolP384r1().Elliptic(),
 			keySizeBits: 384,
 		},
 		{
-			ec:          brainpool.P512r1(),
+			ec:          BrainpoolP512r1().Elliptic(),
 			keySizeBits: 512,
 		},
 	}
@@ -583,7 +582,7 @@ func TestX962EcPointEncoding(t *testing.T) {
 		expBytes []byte
 	}{
 		{
-			ec:       brainpool.P256r1(),
+			ec:       BrainpoolP256r1().Elliptic(),
 			x:        utils.HexToBytes("7ACF3EFC982EC45565A4B155129EFBC74650DCBFA6362D896FC70262E0C2CC5E"),
 			y:        utils.HexToBytes("544552DCB6725218799115B55C9BAA6D9F6BC3A9618E70C25AF71777A9C4922D"),
 			expBytes: utils.HexToBytes("047ACF3EFC982EC45565A4B155129EFBC74650DCBFA6362D896FC70262E0C2CC5E544552DCB6725218799115B55C9BAA6D9F6BC3A9618E70C25AF71777A9C4922D"),
@@ -613,10 +612,9 @@ func TestX962EcPointEncoding(t *testing.T) {
 
 func TestDecodeX962EcPoint(t *testing.T) {
 	p256 := elliptic.P256()
-	p384 := elliptic.P384()
 
-	validP256Uncompressed := elliptic.Marshal(p256, p256.Params().Gx, p256.Params().Gy)
-	validP384Uncompressed := elliptic.Marshal(p384, p384.Params().Gx, p384.Params().Gy)
+	validP256Uncompressed := mustEncodeBasePoint(t, P256())
+	validP384Uncompressed := mustEncodeBasePoint(t, P384())
 
 	tests := []struct {
 		name    string
@@ -624,7 +622,6 @@ func TestDecodeX962EcPoint(t *testing.T) {
 		data    []byte
 		wantErr bool
 	}{
-		// TODO - update to include some brainpool tests
 		{
 			name:    "valid uncompressed point for matching curve",
 			curve:   p256,
@@ -692,8 +689,9 @@ func TestDecodeX962EcPoint(t *testing.T) {
 				t.Fatal("expected Y to be non-nil")
 			}
 
-			if !tt.curve.IsOnCurve(got.X, got.Y) {
-				t.Fatal("decoded point is not on expected curve")
+			// EncodePoint refuses a point that is not on the curve
+			if encoded, err := CurveFromElliptic(tt.curve).EncodePoint(got); err != nil || !bytes.Equal(encoded, tt.data) {
+				t.Fatalf("decoded point encodes to %x (%v), not back to the input", encoded, err)
 			}
 		})
 	}
@@ -703,7 +701,7 @@ func TestDecodeX962EcPointReturnsExpectedCoordinates(t *testing.T) {
 	curve := elliptic.P256()
 	wantX := curve.Params().Gx
 	wantY := curve.Params().Gy
-	data := elliptic.Marshal(curve, wantX, wantY)
+	data := mustEncodeBasePoint(t, P256())
 
 	got, err := DecodeX962EcPoint(curve, data)
 	if err != nil {
@@ -719,6 +717,33 @@ func TestDecodeX962EcPointReturnsExpectedCoordinates(t *testing.T) {
 	}
 }
 
+func TestCheckScalarLen(t *testing.T) {
+	testCases := []struct {
+		name   string
+		curve  elliptic.Curve
+		len    int
+		expErr bool
+	}{
+		{name: "P-256 at the order length", curve: elliptic.P256(), len: 32},
+		{name: "P-256 one byte longer", curve: elliptic.P256(), len: 33, expErr: true},
+		{name: "P-521 at the order length", curve: elliptic.P521(), len: 66},
+		{name: "P-521 one byte longer", curve: elliptic.P521(), len: 67, expErr: true},
+		{name: "brainpoolP512r1 at the order length", curve: BrainpoolP512r1().Elliptic(), len: 64},
+		{name: "brainpoolP512r1 one byte longer", curve: BrainpoolP512r1().Elliptic(), len: 65, expErr: true},
+		{name: "P-192 at the order length", curve: EllipticP192(), len: 24},
+		{name: "P-192 one byte longer", curve: EllipticP192(), len: 25, expErr: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckScalarLen(tc.curve, make([]byte, tc.len))
+			if (err != nil) != tc.expErr {
+				t.Errorf("expected error: %v, got %v", tc.expErr, err)
+			}
+		})
+	}
+}
+
 func TestDoEcDh(t *testing.T) {
 	testCases := []struct {
 		ec         elliptic.Curve
@@ -727,13 +752,13 @@ func TestDoEcDh(t *testing.T) {
 		expected   *EcPoint
 	}{
 		{
-			ec:         brainpool.P256r1(),
+			ec:         BrainpoolP256r1().Elliptic(),
 			privateKey: utils.HexToBytes("80ebafc8a51becd4d90bb640ee38c9fd5c12748d28aaa37096b98c4533c4f5f5"),
 			publicKey:  &EcPoint{X: new(big.Int).SetBytes(utils.HexToBytes("1983917269ac877c0b61544c2c022000d2a5aba723e2d80141e648b40911dc34")), Y: new(big.Int).SetBytes(utils.HexToBytes("59761f27480e4b57181a53d8fe1190ea86c939ac14363178caffc621f0f905c3"))},
 			expected:   &EcPoint{X: new(big.Int).SetBytes(utils.HexToBytes("0346c3ca1a64f5cd62b61d7591020283089496a53db2bb5e900d386e92f4686d")), Y: new(big.Int).SetBytes(utils.HexToBytes("233c7356c897aa066ea4e6df7ec3224ab6f771c0ca8efc8f5332138700047516"))},
 		},
 		{
-			ec:         brainpool.P256r1(),
+			ec:         BrainpoolP256r1().Elliptic(),
 			privateKey: utils.HexToBytes("7F4EF07B9EA82FD78AD689B38D0BC78CF21F249D953BC46F4C6E19259C010F99"),
 			publicKey:  &EcPoint{X: new(big.Int).SetBytes(utils.HexToBytes("824FBA91C9CBE26BEF53A0EBE7342A3BF178CEA9F45DE0B70AA601651FBA3F57")), Y: new(big.Int).SetBytes(utils.HexToBytes("30D8C879AAA9C9F73991E61B58F4D52EB87A0A0C709A49DC63719363CCD13C54"))},
 			expected:   &EcPoint{X: new(big.Int).SetBytes(utils.HexToBytes("60332EF2450B5D247EF6D3868397D398852ED6E8CAF6FFEEF6BF85CA57057FD5")), Y: new(big.Int).SetBytes(utils.HexToBytes("0840CA7415BAF3E43BD414D35AA4608B93A2CAF3A4E3EA4E82C9C13D03EB7181"))},
@@ -857,7 +882,10 @@ func TestCryptoHashFromEcPubKey(t *testing.T) {
 		{"P-521", elliptic.P521(), crypto.SHA512},
 	}
 	for _, tc := range cases {
-		pub := &ecdsa.PublicKey{Curve: tc.curve, X: tc.curve.Params().Gx, Y: tc.curve.Params().Gy}
+		pub, err := ecdsa.ParseUncompressedPublicKey(tc.curve, mustEncodeBasePoint(t, CurveFromElliptic(tc.curve)))
+		if err != nil {
+			t.Fatalf("curve %s: ParseUncompressedPublicKey: %s", tc.name, err)
+		}
 		got := CryptoHashFromEcPubKey(pub)
 		if got != tc.want {
 			t.Errorf("curve %s: got %v, want %v", tc.name, got, tc.want)
@@ -879,10 +907,57 @@ func TestCandidateAaHashes(t *testing.T) {
 		{"P-521", elliptic.P521(), []crypto.Hash{crypto.SHA512, crypto.SHA384, crypto.SHA256, crypto.SHA224}},
 	}
 	for _, tc := range cases {
-		pub := &ecdsa.PublicKey{Curve: tc.curve, X: tc.curve.Params().Gx, Y: tc.curve.Params().Gy}
+		pub, err := ecdsa.ParseUncompressedPublicKey(tc.curve, mustEncodeBasePoint(t, CurveFromElliptic(tc.curve)))
+		if err != nil {
+			t.Fatalf("curve %s: ParseUncompressedPublicKey: %s", tc.name, err)
+		}
 		got := CandidateAaHashes(pub)
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("curve %s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestHashesForCurve(t *testing.T) {
+	sha224 := []crypto.Hash{crypto.SHA224}
+	sha256 := []crypto.Hash{crypto.SHA256, crypto.SHA224}
+	sha384 := []crypto.Hash{crypto.SHA384, crypto.SHA256, crypto.SHA224}
+	sha512 := []crypto.Hash{crypto.SHA512, crypto.SHA384, crypto.SHA256, crypto.SHA224}
+
+	// curve-matched default first, then other ICAO-permitted hashes
+	// (output length <= key length) from strongest to weakest.
+	cases := []struct {
+		curve *Curve
+		want  []crypto.Hash
+	}{
+		{BrainpoolP160r1(), sha224},
+		{P192(), sha224},
+		{BrainpoolP192r1(), sha224},
+		{P224(), sha224},
+		{BrainpoolP224r1(), sha224},
+		{P256(), sha256},
+		{BrainpoolP256r1(), sha256},
+		{BrainpoolP320r1(), sha256},
+		{P384(), sha384},
+		{BrainpoolP384r1(), sha384},
+		{BrainpoolP512r1(), sha512},
+		{P521(), sha512},
+	}
+	for _, tc := range cases {
+		if got := CandidateAaHashesForCurve(tc.curve); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: CandidateAaHashesForCurve = %v, want %v", tc.curve, got, tc.want)
+		}
+		if got := CryptoHashForCurve(tc.curve); got != tc.want[0] {
+			t.Errorf("%s: CryptoHashForCurve = %v, want %v", tc.curve, got, tc.want[0])
+		}
+
+		// the deprecated functions take the same curve as a key of crypto/ecdsa
+		pub := &ecdsa.PublicKey{Curve: tc.curve.Elliptic()}
+		if got := CandidateAaHashes(pub); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: CandidateAaHashes = %v, want %v", tc.curve, got, tc.want)
+		}
+		if got := CryptoHashFromEcPubKey(pub); got != tc.want[0] {
+			t.Errorf("%s: CryptoHashFromEcPubKey = %v, want %v", tc.curve, got, tc.want[0])
 		}
 	}
 }

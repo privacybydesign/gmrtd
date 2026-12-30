@@ -14,6 +14,7 @@ import (
 	"github.com/gmrtd/gmrtd/cms"
 	"github.com/gmrtd/gmrtd/document"
 	"github.com/gmrtd/gmrtd/htmlreport"
+	"github.com/gmrtd/gmrtd/internal/termsafe"
 	"github.com/gmrtd/gmrtd/internal/version"
 	"github.com/gmrtd/gmrtd/iso7816"
 	"github.com/gmrtd/gmrtd/verifier"
@@ -77,10 +78,23 @@ func cscaMasterList() (cms.CertPool, error) {
 }
 
 func readCborFile(path string) ([]byte, error) {
-	if path == "-" {
-		return io.ReadAll(os.Stdin)
+	input := os.Stdin
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		input = f
 	}
-	return os.ReadFile(path)
+	data, err := io.ReadAll(io.LimitReader(input, document.MaxCBORSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > document.MaxCBORSize {
+		return nil, document.ErrCBORTooLarge
+	}
+	return data, nil
 }
 
 func verifyDocument(cscaCertPool cms.CertPool, opts verifyOptions, data []byte) (*document.DocumentEx, error) {
@@ -172,7 +186,7 @@ func main() {
 		if errors.Is(err, flag.ErrHelp) {
 			os.Exit(0)
 		}
-		log.Printf("%s", err)
+		log.Print(termsafe.Escape(err.Error()))
 		os.Exit(1)
 	}
 }

@@ -2,11 +2,11 @@ package pace
 
 import (
 	"bytes"
-	"crypto/elliptic"
 	"encoding/asn1"
 	"errors"
 	"github.com/gmrtd/gmrtd/internal/testlog"
 	"log/slog"
+	"math/big"
 	"reflect"
 	"strings"
 	"testing"
@@ -16,17 +16,48 @@ import (
 	"github.com/gmrtd/gmrtd/iso7816"
 	"github.com/gmrtd/gmrtd/oid"
 	"github.com/gmrtd/gmrtd/password"
+	"github.com/gmrtd/gmrtd/tlv"
 	"github.com/gmrtd/gmrtd/utils"
-	"github.com/osanderson/brainpool"
 )
 
-func mustDecodeX962EcPoint(t *testing.T, ec elliptic.Curve, data []byte) *cryptoutils.EcPoint {
+func mustDecodeX962EcPoint(t *testing.T, ec *cryptoutils.Curve, data []byte) *cryptoutils.EcPoint {
 	t.Helper()
-	point, err := cryptoutils.DecodeX962EcPoint(ec, data)
+	point, err := ec.DecodePoint(data)
 	if err != nil {
-		t.Fatalf("DecodeX962EcPoint error: %s", err)
+		t.Fatalf("DecodePoint error: %s", err)
 	}
 	return point
+}
+
+func mustEncodePoint(tb testing.TB, ec *cryptoutils.Curve, point *cryptoutils.EcPoint) []byte {
+	tb.Helper()
+	encoded, err := ec.EncodePoint(point)
+	if err != nil {
+		tb.Fatalf("EncodePoint error: %s", err)
+	}
+	return encoded
+}
+
+func mustScalarBaseMult(tb testing.TB, ec *cryptoutils.Curve, k []byte) *cryptoutils.EcPoint {
+	tb.Helper()
+	point, err := ec.ScalarBaseMult(k)
+	if err != nil {
+		tb.Fatalf("ScalarBaseMult error: %s", err)
+	}
+	return point
+}
+
+func mustBasePoint(tb testing.TB, ec *cryptoutils.Curve) *cryptoutils.EcPoint {
+	tb.Helper()
+	return mustScalarBaseMult(tb, ec, []byte{1})
+}
+
+// fixedKeys makes a key generator for Pace from one that returns fixed test keys, which
+// cannot fail.
+func fixedKeys(generate func(ec *cryptoutils.Curve) cryptoutils.EcKeypair) func(*cryptoutils.Curve) (cryptoutils.EcKeypair, error) {
+	return func(ec *cryptoutils.Curve) (cryptoutils.EcKeypair, error) {
+		return generate(ec), nil
+	}
 }
 
 func mustStandardisedDomainParams(t *testing.T, paramID int) *DomainParams {
@@ -74,6 +105,61 @@ func TestDecryptNonce(t *testing.T) {
 	}
 }
 
+// The nonce must be one to maxNonceBlocks whole cipher blocks: an empty one decrypts to a nonce
+// that doesn't depend on the password, and a long one stalls the generic curve code.
+func TestDecryptNonceLength(t *testing.T) {
+	pace, err := paceConfigGetByOID(oid.OidPaceEcdhGmAesCbcCmac128)
+	if err != nil {
+		t.Fatalf("paceConfigGetByOID error: %s", err)
+	}
+	kKdf := utils.HexToBytes("89DED1B26624EC1E634C1989302849DD")
+
+	testCases := []struct {
+		name   string
+		len    int
+		expErr bool
+	}{
+		{name: "empty", len: 0, expErr: true},
+		{name: "partial block", len: 15, expErr: true},
+		{name: "one block", len: 16},
+		{name: "maximum", len: maxNonceBlocks * 16},
+		{name: "one block too many", len: (maxNonceBlocks + 1) * 16, expErr: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := pace.decryptNonce(kKdf, make([]byte, tc.len))
+			if tc.expErr != (err != nil) {
+				t.Fatalf("expected error: %v, got %v", tc.expErr, err)
+			}
+			if tc.expErr && !strings.Contains(err.Error(), "invalid nonce length") {
+				t.Errorf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestPaceConfigBlockSize(t *testing.T) {
+	testCases := []struct {
+		oid asn1.ObjectIdentifier
+		exp int
+	}{
+		{oid: oid.OidPaceEcdhGm3DesCbcCbc, exp: 8},
+		{oid: oid.OidPaceEcdhGmAesCbcCmac128, exp: 16},
+		{oid: oid.OidPaceEcdhCamAesCbcCmac256, exp: 16},
+	}
+
+	for _, tc := range testCases {
+		paceConfig, err := paceConfigGetByOID(tc.oid)
+		if err != nil {
+			t.Fatalf("paceConfigGetByOID error: %s", err)
+		}
+		if got := paceConfig.blockSize(); got != tc.exp {
+			t.Errorf("blockSize for %s = %d, expected %d", tc.oid, got, tc.exp)
+		}
+	}
+}
+
 func TestDecryptNonceKeyLengthErr(t *testing.T) {
 	pace, err := paceConfigGetByOID(oid.OidPaceEcdhGmAesCbcCmac128)
 	if err != nil {
@@ -98,7 +184,10 @@ func TestDoGenericMappingEC(t *testing.T) {
 		utils.HexToBytes("60332EF2450B5D247EF6D3868397D398852ED6E8CAF6FFEEF6BF85CA57057FD5"),
 		utils.HexToBytes("0840CA7415BAF3E43BD414D35AA4608B93A2CAF3A4E3EA4E82C9C13D03EB7181"))
 
-	var mappedG *cryptoutils.EcPoint = doGenericMappingEC(s, termShared, domainParams.ec)
+	mappedG, err := doGenericMappingEC(s, termShared, domainParams.ec)
+	if err != nil {
+		t.Fatalf("doGenericMappingEC error: %v", err)
+	}
 
 	var expMappedG *cryptoutils.EcPoint = cryptoutils.NewEcPoint(
 		utils.HexToBytes("8CED63C91426D4F0EB1435E7CB1D74A46723A0AF21C89634F65A9AE87A9265E2"),
@@ -122,8 +211,8 @@ func TestBuild7F49(t *testing.T) {
 
 	rawOID := []byte{0x04, 0x00, 0x7F, 0x00, 0x07, 0x02, 0x02, 0x04, 0x02, 0x02}
 
-	tifdData := encodePubicKeyTemplate7F49(rawOID, cryptoutils.EncodeX962EcPoint(domainParams.ec, chipPub))
-	ticData := encodePubicKeyTemplate7F49(rawOID, cryptoutils.EncodeX962EcPoint(domainParams.ec, termPub))
+	tifdData := encodePubicKeyTemplate7F49(rawOID, mustEncodePoint(t, domainParams.ec, chipPub))
+	ticData := encodePubicKeyTemplate7F49(rawOID, mustEncodePoint(t, domainParams.ec, termPub))
 
 	expTifdData := utils.HexToBytes("7F494F060A04007F000702020402028641049E880F842905B8B3181F7AF7CAA9F0EFB743847F44A306D2D28C1D9EC65DF6DB7764B22277A2EDDC3C265A9F018F9CB852E111B768B326904B59A0193776F094")
 	if !bytes.Equal(expTifdData, tifdData) {
@@ -143,19 +232,19 @@ func TestSelectPaceConfig(t *testing.T) {
 		cardAccessBytes []byte
 		expOid          asn1.ObjectIdentifier
 		expIsEcdh       bool
-		expEc           elliptic.Curve
+		expEc           *cryptoutils.Curve
 	}{
 		{
 			cardAccessBytes: utils.HexToBytes("31283012060a04007f000702020402040201020201103012060a04007f00070202040604020102020110"),
 			expOid:          oid.OidPaceEcdhCamAesCbcCmac256,
 			expIsEcdh:       true,
-			expEc:           brainpool.P384r1(),
+			expEc:           cryptoutils.BrainpoolP384r1(),
 		},
 		{
 			cardAccessBytes: utils.HexToBytes("31283012060a04007f000702020406040201020201103012060a04007f00070202040204020102020110"),
 			expOid:          oid.OidPaceEcdhCamAesCbcCmac256,
 			expIsEcdh:       true,
-			expEc:           brainpool.P384r1(),
+			expEc:           cryptoutils.BrainpoolP384r1(),
 		},
 	}
 	for _, tc := range testCases {
@@ -394,9 +483,9 @@ func TestDoPace_GM_ECDH(t *testing.T) {
 		nfc = iso7816.NewNfcSession(transceiver)
 	}
 
-	getTestKeyGenEc := func() func(ec elliptic.Curve) (keypair cryptoutils.EcKeypair) {
+	getTestKeyGenEc := func() func(ec *cryptoutils.Curve) (keypair cryptoutils.EcKeypair) {
 		var idx int
-		return func(ec elliptic.Curve) (keypair cryptoutils.EcKeypair) {
+		return func(ec *cryptoutils.Curve) (keypair cryptoutils.EcKeypair) {
 			switch idx {
 			case 0:
 				keypair = cryptoutils.NewEcKeypair(
@@ -438,7 +527,7 @@ func TestDoPace_GM_ECDH(t *testing.T) {
 	var pace *Pace = NewPace(nfc, &doc, pass)
 
 	// override EC key-generator (to ensure predictable keys)
-	pace.keyGeneratorEc = getTestKeyGenEc()
+	pace.keyGeneratorEc = fixedKeys(getTestKeyGenEc())
 
 	paceResult, paceCamResult, err := pace.DoPACE()
 	if err != nil {
@@ -566,9 +655,9 @@ func TestDoPace_GM_ECDH_TDES_CBC_NZ(t *testing.T) {
 		nfc = iso7816.NewNfcSession(transceiver)
 	}
 
-	getTestKeyGenEc := func() func(ec elliptic.Curve) (keypair cryptoutils.EcKeypair) {
+	getTestKeyGenEc := func() func(ec *cryptoutils.Curve) (keypair cryptoutils.EcKeypair) {
 		var idx int
-		return func(ec elliptic.Curve) (keypair cryptoutils.EcKeypair) {
+		return func(ec *cryptoutils.Curve) (keypair cryptoutils.EcKeypair) {
 			switch idx {
 			case 0:
 				keypair = cryptoutils.NewEcKeypair(
@@ -608,7 +697,7 @@ func TestDoPace_GM_ECDH_TDES_CBC_NZ(t *testing.T) {
 	var pace *Pace = NewPace(nfc, &doc, pass)
 
 	// override EC key-generator (to ensure predictable keys)
-	pace.keyGeneratorEc = getTestKeyGenEc()
+	pace.keyGeneratorEc = fixedKeys(getTestKeyGenEc())
 
 	paceResult, paceCamResult, err := pace.DoPACE()
 	if err != nil {
@@ -667,9 +756,9 @@ func TestDoPace_CAM_ECDH_DE(t *testing.T) {
 		nfc = iso7816.NewNfcSession(transceiver)
 	}
 
-	getTestKeyGenEc := func() func(ec elliptic.Curve) (keypair cryptoutils.EcKeypair) {
+	getTestKeyGenEc := func() func(ec *cryptoutils.Curve) (keypair cryptoutils.EcKeypair) {
 		var idx int
-		return func(ec elliptic.Curve) (keypair cryptoutils.EcKeypair) {
+		return func(ec *cryptoutils.Curve) (keypair cryptoutils.EcKeypair) {
 			switch idx {
 			case 0:
 				keypair = cryptoutils.NewEcKeypair(
@@ -709,7 +798,7 @@ func TestDoPace_CAM_ECDH_DE(t *testing.T) {
 	var pace *Pace = NewPace(nfc, &doc, pass)
 
 	// override EC key-generator (to ensure predictable keys)
-	pace.keyGeneratorEc = getTestKeyGenEc()
+	pace.keyGeneratorEc = fixedKeys(getTestKeyGenEc())
 
 	paceResult, paceCamResult, err := pace.DoPACE()
 	if err != nil {
@@ -842,6 +931,23 @@ func TestMapNonceGmEcDhApduErr(t *testing.T) {
 	}
 }
 
+// A nonce of zero fails the mapping after the chip's mapping key is received, rather than giving
+// a generator that doesn't depend on the password.
+func TestMapNonceGmEcDhZeroNonce(t *testing.T) {
+	domainParams := mustStandardisedDomainParams(t, 13) // 13: Brainpool P256r1
+	chipMapPub := mustEncodePoint(t, domainParams.ec, mustBasePoint(t, domainParams.ec))
+	rApdu := append(encodeDynAuthData(0x82, chipMapPub), 0x90, 0x00)
+
+	var doc document.Document
+	pass := password.NewPasswordCan("123456")
+	pace := NewPace(iso7816.NewNfcSession(&iso7816.StaticTransceiver{RApdu: rApdu}), &doc, pass)
+
+	_, _, _, _, err := pace.mapNonceGmEcDh(domainParams, make([]byte, 16))
+	if err == nil || !strings.Contains(err.Error(), "nonce is zero") {
+		t.Fatalf("expected a zero nonce error, got %v", err)
+	}
+}
+
 func TestKeyAgreementGmEcDhApduErr(t *testing.T) {
 	// NB we expect an error when an APDU error occurs
 
@@ -902,6 +1008,49 @@ func TestDoCamEcdhMappingNoEcadIcErr(t *testing.T) {
 	// NB we expect an error
 	if err == nil {
 		t.Fatalf("error expected")
+	}
+}
+
+// encryptCaIC encrypts caIC as a chip does in the PACE-CAM mutual authentication response.
+func encryptCaIC(t *testing.T, cipherAlg cryptoutils.BlockCipherAlg, ksEnc, caIC []byte) []byte {
+	t.Helper()
+	block, err := cryptoutils.CipherForKey(cipherAlg, ksEnc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	iv := make([]byte, block.BlockSize())
+	block.Encrypt(iv, bytes.Repeat([]byte{0xff}, block.BlockSize()))
+	ecadIC, err := cryptoutils.CryptCBC(block, iv, cryptoutils.ISO9797Method2Pad(caIC, block.BlockSize()), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ecadIC
+}
+
+// A CA_IC longer than the group order is rejected before it is used as a scalar.
+func TestDoCamEcdhRejectsLongCaIC(t *testing.T) {
+	var doc document.Document
+	var pass password.Password = *password.NewPasswordCan("123456")
+	nfc := iso7816.NewNfcSession(&iso7816.StaticTransceiver{})
+	ksEnc := bytes.Repeat([]byte{0x11}, 32)
+	sm, err := iso7816.NewSecureMessaging(cryptoutils.AES, ksEnc, bytes.Repeat([]byte{0x22}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nfc.SetSecureMessaging(sm)
+	pace := NewPace(nfc, &doc, &pass)
+	domainParams := mustStandardisedDomainParams(t, 13) // 13: Brainpool P256r1
+	pubMapIC := mustDecodeX962EcPoint(t, domainParams.ec, utils.HexToBytes("043d671a984bf1767209f49d46007b1566e5371ceaa1d7e0533ba3b593248bdb1798c2e316163a1be04deefe1eb6362f5ec9d59fc3b7f4cd36029b510bb924ba19"))
+
+	paceConfig, err := paceConfigGetByOID(oid.OidPaceEcdhCamAesCbcCmac256)
+	if err != nil {
+		t.Fatalf("paceConfigGetByOID error: %s", err)
+	}
+
+	ecadIC := encryptCaIC(t, cryptoutils.AES, ksEnc, bytes.Repeat([]byte{0x01}, 33))
+	err = pace.doCamEcdh(paceConfig, domainParams, pubMapIC, ecadIC)
+	if err == nil || !strings.Contains(err.Error(), "CA_IC") {
+		t.Fatalf("expected a CA_IC length error, got %v", err)
 	}
 }
 
@@ -977,12 +1126,11 @@ func newDeCamPace(tb testing.TB, transceiver iso7816.Transceiver, cardAccess *do
 	}
 
 	var idx int
-	keyGenEc := func(ec elliptic.Curve) (keypair cryptoutils.EcKeypair) {
+	keyGenEc := func(ec *cryptoutils.Curve) (keypair cryptoutils.EcKeypair) {
 		if idx == 0 {
 			// the public key is derived on the requested curve, as the real generator does, so a
 			// fuzzed CardAccess selecting other domain parameters still gets a valid point
-			x, y := ec.ScalarBaseMult(deCamTermMapPri)
-			keypair = cryptoutils.EcKeypair{Pri: deCamTermMapPri, Pub: &cryptoutils.EcPoint{X: x, Y: y}}
+			keypair = cryptoutils.EcKeypair{Pri: deCamTermMapPri, Pub: mustScalarBaseMult(tb, ec, deCamTermMapPri)}
 		} else {
 			// NB public key is a dummy as PACE derives it from the mapped generator
 			keypair = cryptoutils.NewEcKeypair(deCamTermKaPri, []byte{0}, []byte{0})
@@ -992,9 +1140,176 @@ func newDeCamPace(tb testing.TB, transceiver iso7816.Transceiver, cardAccess *do
 	}
 
 	pace := NewPace(iso7816.NewNfcSession(transceiver), &doc, pass)
-	pace.keyGeneratorEc = keyGenEc
+	pace.keyGeneratorEc = fixedKeys(keyGenEc)
 
 	return pace, &doc
+}
+
+func TestDoPaceRejectsEqualKeyAgreementPublicKeys(t *testing.T) {
+	cardAccess, err := document.NewCardAccess(deCamCardAccessBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chip iso7816.MockTransceiver
+	for _, pair := range deCamRecording[:3] {
+		chip.AddReqRsp(pair[0], pair[1])
+	}
+	// Return the recorded terminal key (tag 83) as the chip key (tag 84).
+	request := deCamRecording[3][0]
+	cApdu := utils.HexToBytes(request) // short APDU: CLA INS P1 P2 Lc data Le
+	nodes, err := tlv.Decode(cApdu[5 : 5+int(cApdu[4])])
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := nodes.NodeByTag(0x7C).NodeByTag(0x83).Value()
+	if len(key) == 0 {
+		t.Fatal("recorded key-agreement request has no terminal key (tag 83)")
+	}
+	rsp := tlv.NewTlvConstructedNode(0x7C).AddChild(tlv.NewTlvSimpleNode(0x84, key)).Encode()
+	chip.AddReqRsp(request, utils.BytesToHex(rsp)+"9000")
+	p, _ := newDeCamPace(t, &chip, cardAccess)
+	result, cam, err := p.DoPACE()
+	if err == nil || !strings.Contains(err.Error(), "[keyAgreementGmEcDh] terminal and chip public-keys must not be the same") {
+		t.Fatalf("expected equal key-agreement keys to be rejected, got %v", err)
+	}
+	if result == nil || result.Success || cam != nil || p.nfcSession.SM() != nil {
+		t.Fatal("failed key agreement established PACE, CAM evidence, or secure messaging")
+	}
+}
+
+func TestDoPaceRejectsFailedHandshakeExchange(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		step            int
+		response, cause string
+	}{
+		{"invalid nonce ciphertext length", 1, "7C038001009000", "[getNonce] decryptNonce error"},
+		{"invalid key agreement point", 3, "7C038401049000", "unable to decode X9.62 EC point"},
+		{"chip rejects final token exchange", 4, "6300", "[GeneralAuthenticate] DoAPDU bad rApdu status: 6300"},
+		{"missing chip token", 4, "7C009000", "missing tag 86 within 7C"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			access, err := document.NewCardAccess(deCamCardAccessBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var chip iso7816.MockTransceiver
+			for _, exchange := range deCamRecording[:tc.step] {
+				chip.AddReqRsp(exchange[0], exchange[1])
+			}
+			chip.AddReqRsp(deCamRecording[tc.step][0], tc.response)
+			p, _ := newDeCamPace(t, &chip, access)
+			result, cam, err := p.DoPACE()
+			if err == nil || !strings.Contains(err.Error(), tc.cause) {
+				t.Fatalf("expected %q, got %v", tc.cause, err)
+			}
+			if result == nil || result.Success || cam != nil || p.nfcSession.SM() != nil {
+				t.Fatal("failed handshake produced success, CAM evidence, or secure messaging")
+			}
+			if got := len(p.nfcSession.ApduLog().Entries); got != tc.step+1 {
+				t.Fatalf("sent %d APDUs, want %d through the failed exchange", got, tc.step+1)
+			}
+		})
+	}
+}
+
+func TestDoPaceCamMissingEncryptedChipData(t *testing.T) {
+	cardAccess, err := document.NewCardAccess(deCamCardAccessBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chip iso7816.MockTransceiver
+	for _, pair := range deCamRecording[:4] {
+		chip.AddReqRsp(pair[0], pair[1])
+	}
+	// The recorded chip token is valid, but the response omits the CAM data.
+	chip.AddReqRsp(deCamRecording[4][0], "7c0a860819a2b9192e11512a9000")
+	p, _ := newDeCamPace(t, &chip, cardAccess)
+	result, cam, err := p.DoPACE()
+	if err == nil || !strings.Contains(err.Error(), "Tag:8A") {
+		t.Fatalf("expected missing CAM data error, got %v", err)
+	}
+	if result == nil || result.Success || cam != nil || p.nfcSession.SM() != nil {
+		t.Fatal("missing CAM data established PACE, CAM evidence, or secure messaging")
+	}
+}
+
+func TestDoPaceCamRejectsInvalidChipData(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		tokenResponse  string
+		badStaticPoint bool
+		wantErr        string
+	}{
+		{"invalid static public point", deCamRecording[4][1], true, "unable to decode X9.62 EC point"},
+		// Keep the recorded authentication token and shorten tag 8A to one ciphertext byte.
+		{"incomplete ciphertext block", "7c0d860819a2b9192e11512a8a01019000", false, "[decryptEcadIC] CryptCBC error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorded, _ := setupDeCamEvidence(t)
+			if tc.badStaticPoint {
+				keys := deCaPubKeyInfos(t, recorded)[:1]
+				keys[0].ChipAuthenticationPublicKey.SubjectPublicKey = asn1.BitString{Bytes: []byte{0x04}, BitLength: 8}
+				recorded.Mf.CardSecurity.SecurityInfos.ChipAuthPubKeyInfos = keys
+			}
+			var chip iso7816.MockTransceiver
+			for _, exchange := range deCamRecording[:4] {
+				chip.AddReqRsp(exchange[0], exchange[1])
+			}
+			chip.AddReqRsp(deCamRecording[4][0], tc.tokenResponse)
+			p, doc := newDeCamPace(t, &chip, recorded.Mf.CardAccess)
+			doc.Mf.CardSecurity = recorded.Mf.CardSecurity
+			result, cam, err := p.DoPACE()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("DoPACE error = %v, want %q", err, tc.wantErr)
+			}
+			if result == nil || result.Success || cam != nil {
+				t.Fatalf("expected unsuccessful PACE without CAM evidence, got result %v, CAM %v", result, cam)
+			}
+			if p.nfcSession.SM() != nil {
+				t.Fatal("keys from the failed PACE left installed")
+			}
+		})
+	}
+}
+
+func TestDoPaceCamRejectsMappingKeyMismatch(t *testing.T) {
+	recorded, _ := setupDeCamEvidence(t)
+	keys := deCaPubKeyInfos(t, recorded)
+	// The generic CA key uses the same curve but cannot confirm the recorded CAM mapping.
+	recorded.Mf.CardSecurity.SecurityInfos.ChipAuthPubKeyInfos = keys[1:]
+	p, doc := newDeCamPace(t, deCamTransceiver(), recorded.Mf.CardAccess)
+	doc.Mf.CardSecurity = recorded.Mf.CardSecurity
+	result, cam, err := p.DoPACE()
+	if err == nil || !strings.Contains(err.Error(), "PACE CAM verification failed") {
+		t.Fatalf("expected CAM mapping-key mismatch, got %v", err)
+	}
+	if result == nil || result.Success || cam != nil || p.nfcSession.SM() != nil {
+		t.Fatal("mapping-key mismatch produced successful PACE, CAM evidence, or secure messaging")
+	}
+}
+
+func TestDoPaceIncorrectChipToken(t *testing.T) {
+	logs := testlog.CaptureDebug(t)
+	cardAccess, err := document.NewCardAccess(deCamCardAccessBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var transceiver iso7816.MockTransceiver
+	for _, pair := range deCamRecording[:4] {
+		transceiver.AddReqRsp(pair[0], pair[1])
+	}
+	const receivedToken = "0102030405060708"
+	transceiver.AddReqRsp(deCamRecording[4][0], "7c0a8608"+receivedToken+"9000")
+	p, _ := newDeCamPace(t, &transceiver, cardAccess)
+	_, _, err = p.DoPACE()
+	if err == nil || !strings.Contains(err.Error(), "Incorrect TIC") {
+		t.Fatal("expected chip token verification to fail")
+	}
+	testlog.AssertNoSecrets(t, logs.String()+"\n"+err.Error(), map[string]string{
+		"expected chip token": "19a2b9192e11512a",
+		"received chip token": receivedToken,
+	})
 }
 
 func setupDeCamEvidence(t testing.TB) (*document.Document, *document.PaceCamEvidence) {
@@ -1052,6 +1367,29 @@ func TestVerifyEvidenceGenericCaKeyFirst(t *testing.T) {
 	}
 }
 
+func TestVerifyEvidenceFiltersUnrelatedCAMKeys(t *testing.T) {
+	doc, evidence := setupDeCamEvidence(t)
+	infos := doc.Mf.CardSecurity.SecurityInfos
+	keys := deCaPubKeyInfos(t, doc)
+	cam := keys[0]
+	// Use the generic key's different point so selecting either distractor fails verification.
+	otherType, otherCurve := keys[1], keys[1]
+	otherType.ChipAuthenticationPublicKey.Algorithm.Algorithm = oid.OidRsaEncryption
+	otherCurve.ChipAuthenticationPublicKey.Algorithm.Parameters.Bytes = []byte{12}
+	otherType.KeyId, otherCurve.KeyId = cam.KeyId, cam.KeyId
+
+	infos.ChipAuthPubKeyInfos = []document.ChipAuthenticationPublicKeyInfo{otherType, otherCurve, cam}
+	result, err := VerifyEvidence(doc, evidence)
+	if err != nil || result == nil || !result.Success {
+		t.Fatalf("CAM key after unrelated keys failed: %v", err)
+	}
+	infos.ChipAuthPubKeyInfos = infos.ChipAuthPubKeyInfos[:2]
+	result, err = VerifyEvidence(doc, evidence)
+	if result != nil || err == nil || !strings.Contains(err.Error(), "Unable to get Public-Key for CAM") {
+		t.Fatalf("expected missing CAM key, got result %v, error %v", result, err)
+	}
+}
+
 func TestVerifyEvidenceNilEvidence(t *testing.T) {
 	doc, _ := setupDeCamEvidence(t)
 
@@ -1075,11 +1413,92 @@ func TestVerifyEvidenceEmptyField(t *testing.T) {
 func TestVerifyEvidenceOversizedField(t *testing.T) {
 	doc, evidence := setupDeCamEvidence(t)
 
-	tampered := *evidence
-	tampered.EcadIC = make([]byte, 1025)
-	_, err := VerifyEvidence(doc, &tampered)
-	if err == nil {
-		t.Fatalf("Expected error for oversized field")
+	oversized := make([]byte, maxEvidenceFieldLen+1)
+	for _, tc := range []struct {
+		name         string
+		setOversized func(*document.PaceCamEvidence)
+	}{
+		{"Nonce", func(e *document.PaceCamEvidence) { e.Nonce = oversized }},
+		{"TermMapPri", func(e *document.PaceCamEvidence) { e.TermMapPri = oversized }},
+		{"TermMapPub", func(e *document.PaceCamEvidence) { e.TermMapPub = oversized }},
+		{"ChipMapPub", func(e *document.PaceCamEvidence) { e.ChipMapPub = oversized }},
+		{"TermKaPri", func(e *document.PaceCamEvidence) { e.TermKaPri = oversized }},
+		{"TermKaPub", func(e *document.PaceCamEvidence) { e.TermKaPub = oversized }},
+		{"ChipKaPub", func(e *document.PaceCamEvidence) { e.ChipKaPub = oversized }},
+		{"EcadIC", func(e *document.PaceCamEvidence) { e.EcadIC = oversized }},
+	} {
+		t.Run("oversized "+tc.name, func(t *testing.T) {
+			input := *evidence
+			tc.setOversized(&input)
+			result, err := VerifyEvidence(doc, &input)
+			if result != nil || err == nil || !strings.Contains(err.Error(), "evidence field exceeds maximum length") {
+				t.Fatalf("expected field size error and nil result, got result %v, err %v", result, err)
+			}
+		})
+	}
+}
+
+// Scalars longer than any genuine capture are rejected before the curve code uses them.
+func TestVerifyEvidenceRejectsLongScalars(t *testing.T) {
+	doc, evidence := setupDeCamEvidence(t)
+
+	paceConfig, err := paceConfigGetByOID(evidence.PaceOid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainParams := mustStandardisedDomainParams(t, evidence.ParameterId)
+	orderLen := (domainParams.ec.OrderBits() + 7) / 8
+
+	// EcadIC re-encrypted to hold a CA_IC one byte longer than the group order.
+	chipKaPub := mustDecodeX962EcPoint(t, domainParams.ec, evidence.ChipKaPub)
+	sharedSecret, err := domainParams.ec.SharedSecret(evidence.TermKaPri, chipKaPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ksEnc := cryptoutils.KDF(sharedSecret, cryptoutils.KDF_COUNTER_KSENC, paceConfig.cipher, paceConfig.keyLengthBits)
+	longCaIC := encryptCaIC(t, paceConfig.cipher, ksEnc, bytes.Repeat([]byte{0x01}, orderLen+1))
+
+	for _, tc := range []struct {
+		name   string
+		modify func(*document.PaceCamEvidence)
+	}{
+		{"Nonce", func(e *document.PaceCamEvidence) { e.Nonce = make([]byte, (maxNonceBlocks+1)*16) }},
+		{"TermMapPri", func(e *document.PaceCamEvidence) { e.TermMapPri = append([]byte{0x00}, e.TermMapPri...) }},
+		{"TermKaPri", func(e *document.PaceCamEvidence) { e.TermKaPri = append([]byte{0x00}, e.TermKaPri...) }},
+		{"CA_IC", func(e *document.PaceCamEvidence) { e.EcadIC = longCaIC }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := *evidence
+			tc.modify(&input)
+			result, err := VerifyEvidence(doc, &input)
+			if result != nil || err == nil || !strings.Contains(err.Error(), tc.name+":") {
+				t.Fatalf("expected a %s length error and nil result, got result %v, err %v", tc.name, result, err)
+			}
+		})
+	}
+}
+
+func TestVerifyEvidenceRejectsZeroNonce(t *testing.T) {
+	doc, evidence := setupDeCamEvidence(t)
+
+	input := *evidence
+	input.Nonce = make([]byte, len(evidence.Nonce))
+	result, err := VerifyEvidence(doc, &input)
+	if result != nil || err == nil || !strings.Contains(err.Error(), "nonce is zero") {
+		t.Fatalf("expected a zero nonce error and nil result, got result %v, err %v", result, err)
+	}
+}
+
+// A nonce of zero modulo the group order would make the mapped generator independent of the
+// password.
+func TestDoGenericMappingECRejectsZeroNonce(t *testing.T) {
+	domainParams := mustStandardisedDomainParams(t, 13)
+	H := mustBasePoint(t, domainParams.ec)
+
+	for _, s := range [][]byte{make([]byte, 16), domainParams.ec.Order().Bytes()} {
+		if _, err := doGenericMappingEC(s, H, domainParams.ec); err == nil {
+			t.Errorf("expected an error for nonce %x", s)
+		}
 	}
 }
 
@@ -1210,6 +1629,31 @@ func TestVerifyEvidenceSameTermMapAndChipMapPub(t *testing.T) {
 	}
 }
 
+func TestLoadCardSecurityFileMissing(t *testing.T) {
+	nfc := iso7816.NewNfcSession(&iso7816.StaticTransceiver{RApdu: utils.HexToBytes("6A82")})
+	p := NewPace(nfc, &document.Document{}, password.NewPasswordCan("123456"))
+	if err := p.loadCardSecurityFile(); err == nil || !strings.Contains(err.Error(), "EF.CardSecurity") {
+		t.Fatalf("expected a missing EF.CardSecurity error, got %v", err)
+	}
+}
+
+func TestDoPaceCamMissingSecurityInfos(t *testing.T) {
+	cardAccess, err := document.NewCardAccess(deCamCardAccessBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, doc := newDeCamPace(t, deCamTransceiver(), cardAccess)
+	doc.Mf.CardSecurity = &document.CardSecurity{}
+
+	result, camResult, err := p.DoPACE()
+	if err == nil || !strings.Contains(err.Error(), "EF.CardSecurity") {
+		t.Fatalf("expected an EF.CardSecurity error, got %v", err)
+	}
+	if result == nil || result.Success || camResult != nil || p.nfcSession.SM() != nil {
+		t.Fatalf("unexpected authentication results: PACE %v, CAM %v, SM present %t", result, camResult, p.nfcSession.SM() != nil)
+	}
+}
+
 func TestCardSecurityFileApduErr(t *testing.T) {
 	// NB we expect an error when an APDU error occurs
 
@@ -1280,26 +1724,43 @@ func TestDecryptEcadICNonBlockAligned(t *testing.T) {
 	}
 }
 
-func TestDecryptEcadICBadPadding(t *testing.T) {
+func TestDecryptEcadICPadding(t *testing.T) {
 	key := make([]byte, 16)
-
-	// Mirror what decryptEcadIC does internally to compute IV and build ecadIC
-	blockCipher, err := cryptoutils.CipherForKey(cryptoutils.AES, key)
+	block, err := cryptoutils.CipherForKey(cryptoutils.AES, key)
 	if err != nil {
-		t.Fatalf("CipherForKey error: %s", err)
+		t.Fatal(err)
 	}
-	iv := make([]byte, blockCipher.BlockSize())
-	blockCipher.Encrypt(iv, bytes.Repeat([]byte{0xff}, blockCipher.BlockSize()))
+	iv := make([]byte, block.BlockSize())
+	block.Encrypt(iv, bytes.Repeat([]byte{0xff}, block.BlockSize()))
 
-	// Encrypt all-zeros plaintext → decrypts to all-zeros → no 0x80 byte → ISO9797Method2Unpad fails
-	ecadIC, err := cryptoutils.CryptCBC(blockCipher, iv, make([]byte, 16), true)
-	if err != nil {
-		t.Fatalf("CryptCBC error: %s", err)
-	}
-
-	_, err = decryptEcadIC(cryptoutils.AES, key, ecadIC)
-	if err == nil {
-		t.Fatalf("Expected error for bad ISO9797 M2 padding")
+	data := bytes.Repeat([]byte{0x42}, block.BlockSize())
+	padded := append(bytes.Clone(data), 0x80)
+	padded = append(padded, make([]byte, block.BlockSize()-1)...)
+	for _, tc := range []struct {
+		name      string
+		plaintext []byte
+		want      []byte
+	}{
+		{"full padding block", padded, data},
+		{"marker in preceding block", append(bytes.Clone(padded), make([]byte, block.BlockSize())...), nil},
+		{"missing marker", make([]byte, block.BlockSize()), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ecadIC, err := cryptoutils.CryptCBC(block, iv, tc.plaintext, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := decryptEcadIC(cryptoutils.AES, key, ecadIC)
+			if tc.want == nil {
+				if err == nil || got != nil {
+					t.Fatal("expected a padding error and no chip authentication data")
+				}
+				return
+			}
+			if err != nil || !bytes.Equal(got, tc.want) {
+				t.Fatalf("decrypted chip authentication data = %x, err = %v", got, err)
+			}
+		})
 	}
 }
 
@@ -1476,7 +1937,7 @@ const (
 	testTermMapPubYHex = "46d11970b5f76fb564c3b0e54b215528f647ec5a9ab209cdbe262e763d6119a1"
 )
 
-func testTermMapKeyGen(ec elliptic.Curve) cryptoutils.EcKeypair {
+func testTermMapKeyGen(ec *cryptoutils.Curve) cryptoutils.EcKeypair {
 	return cryptoutils.NewEcKeypair(
 		utils.HexToBytes(testTermMapPriHex),
 		utils.HexToBytes(testTermMapPubXHex),
@@ -1495,7 +1956,7 @@ func TestMapNonceGmEcDhBadInnerTag(t *testing.T) {
 	var doc document.Document
 	var pass password.Password = *password.NewPasswordCan("123456")
 	p := NewPace(iso7816.NewNfcSession(transceiver), &doc, &pass)
-	p.keyGeneratorEc = testTermMapKeyGen
+	p.keyGeneratorEc = fixedKeys(testTermMapKeyGen)
 
 	_, _, _, _, err := p.mapNonceGmEcDh(mustStandardisedDomainParams(t, 13), make([]byte, 16))
 	if err == nil {
@@ -1511,7 +1972,7 @@ func TestMapNonceGmEcDhBadEcPoint(t *testing.T) {
 	var doc document.Document
 	var pass password.Password = *password.NewPasswordCan("123456")
 	p := NewPace(iso7816.NewNfcSession(transceiver), &doc, &pass)
-	p.keyGeneratorEc = testTermMapKeyGen
+	p.keyGeneratorEc = fixedKeys(testTermMapKeyGen)
 
 	_, _, _, _, err := p.mapNonceGmEcDh(mustStandardisedDomainParams(t, 13), make([]byte, 16))
 	if err == nil {
@@ -1530,7 +1991,7 @@ func TestMapNonceGmEcDhSamePublicKeys(t *testing.T) {
 	var doc document.Document
 	var pass password.Password = *password.NewPasswordCan("123456")
 	p := NewPace(iso7816.NewNfcSession(transceiver), &doc, &pass)
-	p.keyGeneratorEc = testTermMapKeyGen
+	p.keyGeneratorEc = fixedKeys(testTermMapKeyGen)
 
 	_, _, _, _, err := p.mapNonceGmEcDh(mustStandardisedDomainParams(t, 13), make([]byte, 16))
 	if err == nil {
@@ -1716,7 +2177,7 @@ func TestDoPace_GM_ECDH_RestartsAfterExtendedLeRejected(t *testing.T) {
 
 	pace := NewPace(nfc, &doc, pass)
 	var idx int
-	pace.keyGeneratorEc = func(ec elliptic.Curve) cryptoutils.EcKeypair {
+	pace.keyGeneratorEc = fixedKeys(func(ec *cryptoutils.Curve) cryptoutils.EcKeypair {
 		idx++
 		switch idx {
 		case 1:
@@ -1729,7 +2190,7 @@ func TestDoPace_GM_ECDH_RestartsAfterExtendedLeRejected(t *testing.T) {
 		}
 		t.Fatalf("Invalid key-gen index (idx:%1d)", idx)
 		return cryptoutils.EcKeypair{}
-	}
+	})
 
 	paceResult, _, err := pace.DoPACE()
 	if err != nil {
@@ -1747,6 +2208,41 @@ func TestDoPace_GM_ECDH_RestartsAfterExtendedLeRejected(t *testing.T) {
 	expIns := []byte{0x22, 0x86, 0x22, 0x86, 0x86, 0x86, 0x86}
 	if !bytes.Equal(ins, expIns) {
 		t.Errorf("APDU sequence (INS) = %x, want %x", ins, expIns)
+	}
+}
+
+func TestDoPaceCamStopsAfterShortRetryRejected(t *testing.T) {
+	access, err := document.NewCardAccess(deCamCardAccessBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mse, shortGA := deCamRecording[0][0], deCamRecording[1][0]
+	// The recorded first GENERAL AUTHENTICATE (10 86 00 00 | Lc 02 | 7C00 | Le 00) in
+	// extended-length form, as sent while the session allows Le 65536: Lc 00 0002, Le 0000.
+	extendedGA := "108600000000027C000000"
+	var chip iso7816.MockTransceiver
+	chip.AddReqRsp(mse, "9000")
+	chip.AddReqRsp(extendedGA, "6700")
+	chip.AddReqRsp(shortGA, "6982")
+	p, _ := newDeCamPace(t, &chip, access)
+	p.nfcSession.SetMaxLe(65536)
+
+	result, cam, err := p.DoPACE()
+	if err == nil || !strings.Contains(err.Error(), "6982") {
+		t.Fatalf("expected the restarted handshake's status 6982, got %v", err)
+	}
+	if result == nil || result.Success || cam != nil || p.nfcSession.SM() != nil {
+		t.Fatal("expected unsuccessful PACE, no CAM evidence and no secure messaging")
+	}
+	want := []string{mse, extendedGA, mse, shortGA}
+	entries := p.nfcSession.ApduLog().Entries
+	if len(entries) != len(want) {
+		t.Fatalf("sent %d commands, want %d", len(entries), len(want))
+	}
+	for i, command := range want {
+		if !bytes.Equal(entries[i].Tx, utils.HexToBytes(command)) {
+			t.Errorf("command %d = %x, want %s", i, entries[i].Tx, command)
+		}
 	}
 }
 
@@ -1771,5 +2267,283 @@ func TestDoPace_MseSetATRejected(t *testing.T) {
 	}
 	if n := len(nfc.ApduLog().Entries); n != 1 {
 		t.Errorf("expected 1 APDU (no restart), got %d", n)
+	}
+}
+
+func TestDoPaceCamInvalidCardSecurityFile(t *testing.T) {
+	access, err := document.NewCardAccess(deCamCardAccessBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chip iso7816.MockTransceiver
+	for _, exchange := range deCamRecording[:6] {
+		chip.AddReqRsp(exchange[0], exchange[1])
+	}
+	// The protected READ BINARY returns 30020500, a complete four-byte file
+	// containing ASN.1 NULL where CMS expects a content type. DE session SSC = 4.
+	chip.AddReqRsp(deCamRecording[6][0], "871101383bf65f717a82a5c6b83237ccd4f700990290008e08f1230c008454fe8d9000")
+	p, doc := newDeCamPace(t, &chip, access)
+	result, cam, err := p.DoPACE()
+	if err == nil || !strings.Contains(err.Error(), "[loadCardSecurityFile] NewCardSecurity error") {
+		t.Fatalf("expected EF.CardSecurity parse error, got %v", err)
+	}
+	if result == nil || result.Success || cam != nil || doc.Mf.CardSecurity != nil || p.nfcSession.SM() != nil {
+		t.Fatal("invalid EF.CardSecurity produced successful PACE, CAM evidence, a parsed file, or secure messaging")
+	}
+}
+
+func TestStandardizedDomainParameterID(t *testing.T) {
+	integer := func(content ...byte) asn1.RawValue {
+		return asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagInteger, Bytes: content}
+	}
+	for _, tc := range []struct {
+		name   string
+		params asn1.RawValue
+		wantID int
+		wantOK bool
+	}{
+		{"one-byte ID", integer(13), 13, true},
+		{"zero", integer(0), 0, true},
+		{"leading zero byte", integer(0x00, 0x0D), 0, false},
+		{"wraps to 13 in an int", integer(0x01, 0, 0, 0, 0, 0, 0, 0, 0x0D), 0, false},
+		{"negative", integer(0xFF), 0, false},
+		{"empty", integer(), 0, false},
+		{"not an INTEGER", asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagOctetString, Bytes: []byte{13}}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if id, ok := standardizedDomainParameterID(tc.params); id != tc.wantID || ok != tc.wantOK {
+				t.Errorf("got (%d, %t), want (%d, %t)", id, ok, tc.wantID, tc.wantOK)
+			}
+		})
+	}
+}
+
+// A CAM key whose parameter ID only matches after integer overflow must not be selected.
+func TestVerifyEvidenceIgnoresOverlongParameterID(t *testing.T) {
+	doc, evidence := setupDeCamEvidence(t)
+	cam := deCaPubKeyInfos(t, doc)[0]
+	cam.ChipAuthenticationPublicKey.Algorithm.Parameters.Bytes = []byte{0x01, 0, 0, 0, 0, 0, 0, 0, 0x0D}
+	doc.Mf.CardSecurity.SecurityInfos.ChipAuthPubKeyInfos = []document.ChipAuthenticationPublicKeyInfo{cam}
+	result, err := VerifyEvidence(doc, evidence)
+	if result != nil || err == nil || !strings.Contains(err.Error(), "Unable to get Public-Key for CAM") {
+		t.Fatalf("expected no usable CAM key, got result %v, err %v", result, err)
+	}
+}
+
+// These tests cover the points and scalars that the curve refuses: each must end PACE with an
+// error, where the arithmetic used before would have panicked or carried on with (0, 0).
+
+var errTestKeyGen = errors.New("no key")
+
+// badKeyGenerators are key generators whose key cannot be used.
+func badKeyGenerators(t *testing.T, ec *cryptoutils.Curve) map[string]func(*cryptoutils.Curve) (cryptoutils.EcKeypair, error) {
+	t.Helper()
+
+	base := mustBasePoint(t, ec)
+	fixed := func(pri []byte, pub *cryptoutils.EcPoint) func(*cryptoutils.Curve) (cryptoutils.EcKeypair, error) {
+		return func(*cryptoutils.Curve) (cryptoutils.EcKeypair, error) {
+			return cryptoutils.EcKeypair{Pri: pri, Pub: pub}, nil
+		}
+	}
+
+	return map[string]func(*cryptoutils.Curve) (cryptoutils.EcKeypair, error){
+		"generator fails": func(*cryptoutils.Curve) (cryptoutils.EcKeypair, error) {
+			return cryptoutils.EcKeypair{}, errTestKeyGen
+		},
+		"public key not on the curve": fixed([]byte{0x02}, &cryptoutils.EcPoint{X: big.NewInt(1), Y: big.NewInt(1)}),
+		"private key of zero":         fixed(make([]byte, 32), base),
+	}
+}
+
+func negated(ec *cryptoutils.Curve, point *cryptoutils.EcPoint) *cryptoutils.EcPoint {
+	return &cryptoutils.EcPoint{X: point.X, Y: new(big.Int).Sub(ec.Prime(), point.Y)}
+}
+
+func TestMapNonceGmEcDhRejectsUnusableKey(t *testing.T) {
+	domainParams := mustStandardisedDomainParams(t, 13) // 13: Brainpool P256r1
+	chipMapPub := mustEncodePoint(t, domainParams.ec, mustScalarBaseMult(t, domainParams.ec, []byte{0x07}))
+	rApdu := append(encodeDynAuthData(0x82, chipMapPub), 0x90, 0x00)
+	nonce := utils.HexToBytes("3F00C4D39D153F2B2A214A078D899B22")
+
+	for name, keyGen := range badKeyGenerators(t, domainParams.ec) {
+		var doc document.Document
+		pace := NewPace(iso7816.NewNfcSession(&iso7816.StaticTransceiver{RApdu: rApdu}), &doc, password.NewPasswordCan("123456"))
+		pace.keyGeneratorEc = keyGen
+
+		mapped, pubMapIC, _, _, err := pace.mapNonceGmEcDh(domainParams, nonce)
+		if err == nil || mapped != nil || pubMapIC != nil {
+			t.Errorf("%s: mapNonceGmEcDh = %v, %v, %v, want an error", name, mapped, pubMapIC, err)
+		}
+	}
+}
+
+func TestKeyAgreementGmEcDhRejectsUnusableKey(t *testing.T) {
+	domainParams := mustStandardisedDomainParams(t, 13) // 13: Brainpool P256r1
+	mappedG := mustScalarBaseMult(t, domainParams.ec, []byte{0x05})
+	chipPub := mustEncodePoint(t, domainParams.ec, mustScalarBaseMult(t, domainParams.ec, []byte{0x07}))
+	rApdu := append(encodeDynAuthData(0x84, chipPub), 0x90, 0x00)
+
+	keyGens := badKeyGenerators(t, domainParams.ec)
+	// the key agreement derives its public key from the mapped generator and ignores the one
+	// that the generator returns
+	delete(keyGens, "public key not on the curve")
+
+	for name, keyGen := range keyGens {
+		var doc document.Document
+		transceiver := &iso7816.StaticTransceiver{RApdu: rApdu}
+		pace := NewPace(iso7816.NewNfcSession(transceiver), &doc, password.NewPasswordCan("123456"))
+		pace.keyGeneratorEc = keyGen
+
+		secret, keypair, _, err := pace.keyAgreementGmEcDh(domainParams, mappedG)
+		if err == nil || secret != nil || keypair != nil {
+			t.Errorf("%s: keyAgreementGmEcDh = %x, %v, %v, want an error", name, secret, keypair, err)
+		}
+	}
+
+	// a mapped generator that is not on the curve is refused before anything is sent
+	var doc document.Document
+	pace := NewPace(iso7816.NewNfcSession(&iso7816.StaticTransceiver{RApdu: rApdu}), &doc, password.NewPasswordCan("123456"))
+	notOnCurve := &cryptoutils.EcPoint{X: big.NewInt(1), Y: big.NewInt(1)}
+	if secret, _, _, err := pace.keyAgreementGmEcDh(domainParams, notOnCurve); err == nil || secret != nil {
+		t.Errorf("keyAgreementGmEcDh with a generator off the curve = %x, %v, want an error", secret, err)
+	}
+	if entries := pace.nfcSession.ApduLog().Entries; len(entries) != 0 {
+		t.Errorf("%d APDUs sent for a generator off the curve, want none", len(entries))
+	}
+}
+
+func TestDoGenericMappingECRejectsUnusablePoints(t *testing.T) {
+	ec := mustStandardisedDomainParams(t, 13).ec
+	s := utils.HexToBytes("3F00C4D39D153F2B2A214A078D899B22")
+	sG := mustScalarBaseMult(t, ec, s)
+
+	testCases := []struct {
+		name string
+		H    *cryptoutils.EcPoint
+	}{
+		// the mapped generator s*G + H would be the point at infinity
+		{"H is -s*G", negated(ec, sG)},
+		{"H not on the curve", &cryptoutils.EcPoint{X: big.NewInt(1), Y: big.NewInt(1)}},
+		{"H at infinity", &cryptoutils.EcPoint{X: new(big.Int), Y: new(big.Int)}},
+		{"H missing", nil},
+	}
+	for _, tc := range testCases {
+		if mapped, err := doGenericMappingEC(s, tc.H, ec); mapped != nil || err == nil {
+			t.Errorf("%s: doGenericMappingEC = %v, %v, want an error", tc.name, mapped, err)
+		}
+	}
+
+	// H = s*G is not a special case: the mapped generator is 2*s*G
+	want, err := ec.ScalarMult(sG, []byte{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mapped, err := doGenericMappingEC(s, sG, ec); err != nil || !mapped.Equal(*want) {
+		t.Errorf("doGenericMappingEC with H = s*G: %v, %v, want %v", mapped, err, want)
+	}
+}
+
+func TestPaceCamEvidenceWithKeys(t *testing.T) {
+	ec := mustStandardisedDomainParams(t, 13).ec
+	valid := mustBasePoint(t, ec)
+	other := mustScalarBaseMult(t, ec, []byte{0x02})
+	invalid := &cryptoutils.EcPoint{X: big.NewInt(1), Y: big.NewInt(1)}
+
+	evidence, err := (&paceCamEvidence{nonce: []byte{0x01}}).withKeys(ec, valid, other, valid)
+	if err != nil {
+		t.Fatalf("withKeys: %s", err)
+	}
+	if !bytes.Equal(evidence.chipMapPub, mustEncodePoint(t, ec, valid)) || !bytes.Equal(evidence.termKaPub, mustEncodePoint(t, ec, other)) ||
+		!bytes.Equal(evidence.chipKaPub, mustEncodePoint(t, ec, valid)) || !bytes.Equal(evidence.nonce, []byte{0x01}) {
+		t.Errorf("withKeys returned %+v", evidence)
+	}
+
+	testCases := []struct {
+		name                             string
+		chipMapPub, termKaPub, chipKaPub *cryptoutils.EcPoint
+		want                             string
+	}{
+		{"chip mapping key", invalid, valid, valid, "chip mapping public-key"},
+		{"terminal key", valid, invalid, valid, "terminal public-key"},
+		{"chip key", valid, valid, invalid, "chip public-key"},
+	}
+	for _, tc := range testCases {
+		evidence, err := (&paceCamEvidence{}).withKeys(ec, tc.chipMapPub, tc.termKaPub, tc.chipKaPub)
+		if evidence != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: withKeys = %v, %v, want an error naming the %s", tc.name, evidence, err, tc.want)
+		}
+	}
+}
+
+// A CA_IC of zero has no public key to compare with the chip's mapping key.
+func TestDoCamEcdhRejectsZeroCaIC(t *testing.T) {
+	var doc document.Document
+	nfc := iso7816.NewNfcSession(&iso7816.StaticTransceiver{})
+	ksEnc := bytes.Repeat([]byte{0x11}, 32)
+	sm, err := iso7816.NewSecureMessaging(cryptoutils.AES, ksEnc, bytes.Repeat([]byte{0x22}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nfc.SetSecureMessaging(sm)
+	pace := NewPace(nfc, &doc, password.NewPasswordCan("123456"))
+
+	doc2, evidence := setupDeCamEvidence(t)
+	doc.Mf.CardSecurity = doc2.Mf.CardSecurity
+	domainParams := mustStandardisedDomainParams(t, evidence.ParameterId)
+	pubMapIC := mustDecodeX962EcPoint(t, domainParams.ec, evidence.ChipMapPub)
+
+	paceConfig, err := paceConfigGetByOID(oid.OidPaceEcdhCamAesCbcCmac256)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ecadIC := encryptCaIC(t, cryptoutils.AES, ksEnc, make([]byte, (domainParams.ec.OrderBits()+7)/8))
+	err = pace.doCamEcdh(paceConfig, domainParams, pubMapIC, ecadIC)
+	if err == nil || !strings.Contains(err.Error(), "PACE CAM verification failed") {
+		t.Fatalf("expected the CAM verification to fail, got %v", err)
+	}
+}
+
+// Private keys of zero in an evidence file have no public keys: nothing can be re-derived.
+func TestVerifyEvidenceRejectsZeroScalars(t *testing.T) {
+	doc, evidence := setupDeCamEvidence(t)
+
+	paceConfig, err := paceConfigGetByOID(evidence.PaceOid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ec := mustStandardisedDomainParams(t, evidence.ParameterId).ec
+	order := ec.Order().Bytes()
+
+	sharedSecret, err := ec.SharedSecret(evidence.TermKaPri, mustDecodeX962EcPoint(t, ec, evidence.ChipKaPub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ksEnc := cryptoutils.KDF(sharedSecret, cryptoutils.KDF_COUNTER_KSENC, paceConfig.cipher, paceConfig.keyLengthBits)
+
+	for _, tc := range []struct {
+		name   string
+		want   string
+		modify func(*document.PaceCamEvidence)
+	}{
+		{"TermMapPri of zero", "TermMapPri:", func(e *document.PaceCamEvidence) { e.TermMapPri = make([]byte, len(e.TermMapPri)) }},
+		{"TermMapPri at the group order", "TermMapPri:", func(e *document.PaceCamEvidence) { e.TermMapPri = order }},
+		{"TermKaPri of zero", "TermKaPri:", func(e *document.PaceCamEvidence) { e.TermKaPri = make([]byte, len(e.TermKaPri)) }},
+		{"TermKaPri at the group order", "TermKaPri:", func(e *document.PaceCamEvidence) { e.TermKaPri = order }},
+		{"CA_IC of zero", "PACE CAM verification failed", func(e *document.PaceCamEvidence) {
+			e.EcadIC = encryptCaIC(t, paceConfig.cipher, ksEnc, make([]byte, len(order)))
+		}},
+		{"CA_IC at the group order", "PACE CAM verification failed", func(e *document.PaceCamEvidence) {
+			e.EcadIC = encryptCaIC(t, paceConfig.cipher, ksEnc, order)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := *evidence
+			tc.modify(&input)
+			result, err := VerifyEvidence(doc, &input)
+			if result != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected an error with %q and nil result, got result %v, err %v", tc.want, result, err)
+			}
+		})
 	}
 }

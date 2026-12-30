@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/gmrtd/gmrtd/cms"
+	"github.com/gmrtd/gmrtd/cryptoutils"
 	"github.com/gmrtd/gmrtd/document"
+	"github.com/gmrtd/gmrtd/internal/testchip"
 	"github.com/gmrtd/gmrtd/iso7816"
 	"github.com/gmrtd/gmrtd/oid"
 	"github.com/gmrtd/gmrtd/pace"
@@ -124,9 +128,7 @@ func TestReadLDS1DgsMissingSOD(t *testing.T) {
 	var reader *Reader = NewReader(&status, nfc, EmptyCscaTrustStore(t))
 	var password *password.Password = password.NewPasswordNil()
 	var state *ReaderState = NewReaderState(nil, nil, password)
-	var err error
-
-	err = readLDS1dgs(reader, state)
+	err := readLDS1dgs(reader, state)
 	if err == nil {
 		t.Errorf("Expected error")
 	}
@@ -150,6 +152,105 @@ func TestReadLDS1DgsFilesNotFound(t *testing.T) {
 	err = readLDS1dgs(reader, state)
 	if err != nil {
 		t.Errorf("Unexpected error: readLDS1files: %s", err)
+	}
+}
+
+// dropDG1Read simulates loss of the protected READ BINARY response after DG1 selection.
+type dropDG1Read struct {
+	iso7816.Transceiver
+	files *testchip.Files
+}
+
+func (chip dropDG1Read) Transceive(cla, ins, p1, p2 int, data []byte, le int, encoded []byte) []byte {
+	if ins == int(iso7816.INS_READ_BINARY) && bytes.Equal(chip.files.Selected(), chip.files.ByID[MRTDFileIdDG1]) {
+		return nil
+	}
+	return chip.Transceiver.Transceive(cla, ins, p1, p2, data, le, encoded)
+}
+
+func TestReadDocumentStopsOnDG1Failure(t *testing.T) {
+	doc, err := document.SampleDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass, err := password.NewPasswordMrzi("123456", "100101", "301225")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                   string
+		loseResponse           bool
+		wantContext, wantCause string
+	}{
+		{"transport error", true, fmt.Sprintf("ReadFile(fileId:%d)", MRTDFileIdDG1), "rApdu length"},
+		{"missing MRZ", false, "Parse DG(fileId:1)", "MRZ Tag (5F1F) missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := &testchip.Files{ByID: map[uint16][]byte{
+				MRTDFileIdEFSOD: doc.Mf.Lds1.Sod.RawData,
+				MRTDFileIdDG1:   utils.HexToBytes("61025C00"),
+			}}
+			var chip iso7816.Transceiver = testchip.NewBAC(t, pass, files)
+			if tc.loseResponse {
+				chip = dropDG1Read{chip, files}
+			}
+			var status MockStatus
+			r := NewReader(&status, iso7816.NewNfcSession(chip), EmptyCscaTrustStore(t))
+			_, _, err := r.ReadDocument(pass, nil, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.wantContext) || !strings.Contains(err.Error(), tc.wantCause) {
+				t.Fatalf("expected DG1 %s, got %v", tc.name, err)
+			}
+			var groups []int
+			for _, event := range status.Recorded() {
+				switch event.Phase {
+				case STATUS_PHASE_READING_DATA_GROUP:
+					groups = append(groups, event.DataGroup)
+				case STATUS_PHASE_FINISHED:
+					t.Error("reported a finished read after DG1 failed")
+				}
+			}
+			if !reflect.DeepEqual(groups, []int{1}) {
+				t.Errorf("read groups %v, want only DG1", groups)
+			}
+		})
+	}
+}
+
+func TestReadDocumentRetainsDG1AfterDG2Fails(t *testing.T) {
+	sample, err := document.SampleDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass, err := password.NewPasswordMrzi("123456", "100101", "301225")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := &testchip.Files{ByID: map[uint16][]byte{
+		MRTDFileIdEFSOD: sample.Mf.Lds1.Sod.RawData,
+		MRTDFileIdDG1:   sample.Mf.Lds1.Dg1.RawData,
+		MRTDFileIdDG2:   utils.HexToBytes("75025C00"), // No biometric information group.
+	}}
+	var status MockStatus
+	r := NewReader(&status, iso7816.NewNfcSession(testchip.NewBAC(t, pass, files)), EmptyCscaTrustStore(t))
+	doc, log, err := r.ReadDocument(pass, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "Parse DG(fileId:2)") || !strings.Contains(err.Error(), "missing tag (7F61)") {
+		t.Fatalf("expected DG2 parse error, got %v", err)
+	}
+	if doc == nil || !reflect.DeepEqual(doc.Document.Mf.Lds1.Dg1, sample.Mf.Lds1.Dg1) || doc.Document.Mf.Lds1.Dg2 != nil {
+		t.Fatal("expected the partial document to retain the parsed DG1 and omit DG2")
+	}
+	if log == nil || len(log.Entries) == 0 {
+		t.Fatal("expected the APDU log for the partial read")
+	}
+	last := log.Entries[len(log.Entries)-1]
+	if !bytes.Equal(last.Rx, utils.HexToBytes("75025C009000")) || last.Child == nil {
+		t.Fatalf("expected the final protected read to return the DG2 bytes, got %x", last.Rx)
+	}
+	events := status.Recorded()
+	want := []Status{{Phase: STATUS_PHASE_READING_DATA_GROUP, DataGroup: 1}, {Phase: STATUS_PHASE_READING_DATA_GROUP, DataGroup: 2}}
+	first := slices.Index(events, want[0])
+	if first < 0 || !slices.Equal(events[first:], want) {
+		t.Errorf("expected the read to stop at DG2 after DG1, got %v", events)
 	}
 }
 
@@ -517,9 +618,7 @@ func TestPerformPaceEmptyDocument(t *testing.T) {
 	var password *password.Password = password.NewPasswordNil()
 	var state *ReaderState = NewReaderState(nil, nil, password)
 
-	var err error
-
-	err = performPace(reader, state)
+	err := performPace(reader, state)
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -694,6 +793,296 @@ func TestPerformPaceSkipPace(t *testing.T) {
 	}
 }
 
+func TestPerformBacPreservesPaceSession(t *testing.T) {
+	nfc := iso7816.NewNfcSession(&PanicTransceiver{P: "BAC sent an APDU after PACE"})
+	reader := NewReader(&MockStatus{}, nfc, EmptyCscaTrustStore(t))
+	sm, err := iso7816.NewSecureMessaging(cryptoutils.AES, make([]byte, 16), make([]byte, 16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nfc.SetSecureMessaging(sm)
+	pass, err := password.NewPasswordMrzi("123456", "100101", "301225")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := NewReaderState(nil, nil, pass)
+	state.docEx.Session.PaceResult = &document.PaceResult{Success: true}
+	if err := performBac(reader, state); err != nil {
+		t.Fatal(err)
+	}
+	if nfc.SM() != sm || state.docEx.Session.BacResult != nil || state.docEx.Session.BacErr != nil {
+		t.Fatal("expected the original PACE secure messaging session and no BAC attempt")
+	}
+}
+
+func TestPerformBacExternalAuthenticateRejected(t *testing.T) {
+	// The chip answers GET CHALLENGE, then rejects EXTERNAL AUTHENTICATE (6300: wrong key). BAC must
+	// fail closed: performBac returns an error that wraps Session.BacErr, and no secure messaging is set
+	// up, so the read stops here instead of reading files from a chip that was not authenticated.
+
+	var status MockStatus
+	var nfc *iso7816.NfcSession = iso7816.NewNfcSession(&iso7816.SequenceTransceiver{RApdus: [][]byte{
+		utils.HexToBytes("01020304050607089000"), // GET CHALLENGE: RND.IC
+		utils.HexToBytes("6300"),                 // EXTERNAL AUTHENTICATE: authentication failed
+	}})
+	var reader *Reader = NewReader(&status, nfc, EmptyCscaTrustStore(t))
+
+	pass, err := password.NewPasswordMrzi("123456", "100101", "301225")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	var state *ReaderState = NewReaderState(nil, nil, pass)
+
+	err = performBac(reader, state)
+	if err == nil {
+		t.Fatalf("expected BAC error to be returned (fail closed)")
+	}
+
+	if state.docEx.Session.BacErr == nil {
+		t.Fatalf("BacErr expected")
+	}
+
+	if !errors.Is(err, state.docEx.Session.BacErr) {
+		t.Fatalf("returned error should wrap BacErr; got %v", err)
+	}
+
+	if state.docEx.Session.BacResult == nil || state.docEx.Session.BacResult.Success {
+		t.Fatalf("BacResult FAILURE expected")
+	}
+
+	if nfc.SM() != nil {
+		t.Fatalf("no secure messaging expected after a failed BAC")
+	}
+}
+
+// bacRejectingTransceiver rejects EXTERNAL AUTHENTICATE but, like a clone or an emulator, still
+// serves EF.SOD in plain afterwards
+type bacRejectingTransceiver struct {
+	testchip.Files
+}
+
+func (transceiver *bacRejectingTransceiver) Transceive(cla, ins, p1, p2 int, data []byte, le int, encodedData []byte) []byte {
+	switch ins {
+	case int(iso7816.INS_GET_CHALLENGE):
+		return utils.HexToBytes("01020304050607089000")
+	case int(iso7816.INS_EXTERNAL_AUTHENTICATE):
+		return utils.HexToBytes("6300")
+	}
+	return transceiver.Files.Transceive(cla, ins, p1, p2, data, le, encodedData)
+}
+
+func TestReadDocumentFailsClosedOnBacError(t *testing.T) {
+	sampleDoc, err := document.SampleDocument()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	var status MockStatus
+	transceiver := &bacRejectingTransceiver{testchip.Files{ByID: map[uint16][]byte{MRTDFileIdEFSOD: sampleDoc.Mf.Lds1.Sod.RawData}}}
+	var reader *Reader = NewReader(&status, iso7816.NewNfcSession(transceiver), EmptyCscaTrustStore(t))
+
+	pass, err := password.NewPasswordMrzi("123456", "100101", "301225")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	docEx, _, err := reader.ReadDocument(pass, nil, nil)
+	if err == nil {
+		t.Fatalf("expected ReadDocument to fail on the BAC error")
+	}
+
+	if docEx == nil || docEx.Session.BacErr == nil {
+		t.Fatalf("BacErr expected")
+	}
+
+	if !errors.Is(err, docEx.Session.BacErr) {
+		t.Fatalf("returned error should wrap BacErr; got %v", err)
+	}
+
+	if docEx.Document.Mf.Lds1.Sod != nil || docEx.Document.Mf.Lds1.Dg1 != nil {
+		t.Fatalf("no data groups expected after a failed BAC")
+	}
+}
+
+func TestPerformBacCanPasswordFailsClosed(t *testing.T) {
+	// BAC only runs with an MRZ password: DoBAC skips a CAN without sending a command and returns
+	// (nil, nil). With no secure messaging from PACE either, performBac must fail closed rather than
+	// let the read continue in plain.
+
+	var status MockStatus
+	var nfc *iso7816.NfcSession = iso7816.NewNfcSession(&PanicTransceiver{P: "no BAC command expected"})
+	var reader *Reader = NewReader(&status, nfc, EmptyCscaTrustStore(t))
+	var state *ReaderState = NewReaderState(nil, nil, password.NewPasswordCan("123456"))
+
+	err := performBac(reader, state)
+	if !errors.Is(err, ErrNoSecureMessaging) {
+		t.Fatalf("expected ErrNoSecureMessaging; got %v", err)
+	}
+
+	if state.docEx.Session.BacErr != nil || state.docEx.Session.BacResult != nil {
+		t.Fatalf("no BAC attempt expected for a CAN password")
+	}
+
+	if nfc.SM() != nil {
+		t.Fatalf("no secure messaging expected")
+	}
+}
+
+func TestReadDocumentCanWithoutPaceFailsClosed(t *testing.T) {
+	// A CAN read that ends access control without secure messaging must stop before any LDS file is
+	// read, whichever way PACE was not used. The chip serves EF.CardAccess (when listed) and EF.SOD in
+	// plain and answers PACE and BAC commands as unsupported, like a clone or an emulator would.
+
+	sampleDoc, err := document.SampleDocument()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	cardAccessPace := utils.HexToBytes("31143012060A04007F0007020204020402010202010D")        // PACE, brainpoolP256r1
+	cardAccessUnsupported := utils.HexToBytes("31143012060A04007F00070202040204020102020120") // PACE, proprietary parameters (id 32)
+
+	tests := []struct {
+		name       string
+		cardAccess []byte
+		configure  func(*Reader)
+	}{
+		{"SkipPace", cardAccessPace, func(r *Reader) { r.SkipPace() }},
+		{"PACE unsupported locally", cardAccessUnsupported, func(*Reader) {}},
+		{"PACE failed with AllowBacFallbackOnPaceError", cardAccessPace, func(r *Reader) { r.AllowBacFallbackOnPaceError() }},
+		{"PACE not offered", nil, func(*Reader) {}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[uint16][]byte{MRTDFileIdEFSOD: sampleDoc.Mf.Lds1.Sod.RawData}
+			if tc.cardAccess != nil {
+				files[MRTDFileIdCardAccess] = tc.cardAccess
+			}
+
+			var status MockStatus
+			var nfc *iso7816.NfcSession = iso7816.NewNfcSession(&testchip.Files{ByID: files})
+			var reader *Reader = NewReader(&status, nfc, EmptyCscaTrustStore(t))
+			tc.configure(reader)
+
+			docEx, _, err := reader.ReadDocument(password.NewPasswordCan("123456"), nil, nil)
+			if !errors.Is(err, ErrNoSecureMessaging) {
+				t.Fatalf("expected ErrNoSecureMessaging; got %v", err)
+			}
+
+			if docEx == nil || docEx.Session.BacErr != nil {
+				t.Fatalf("no BAC error expected for a CAN password")
+			}
+
+			if paceErr := docEx.Session.PaceErr; paceErr != nil && !errors.Is(err, paceErr) {
+				t.Fatalf("returned error should wrap PaceErr (%v); got %v", paceErr, err)
+			}
+
+			if docEx.Document.Mf.Lds1.Sod != nil || docEx.Document.Mf.Lds1.Dg1 != nil {
+				t.Fatalf("no LDS file expected to be read without secure messaging")
+			}
+		})
+	}
+}
+
+func TestPerformChipAuthenticationUsesAAChallenge(t *testing.T) {
+	// Recorded RSA AA exchange for the DG15 in SampleDocument.
+	const command = "008800000896302b0f3d7e786400"
+	const signedResponse = "474256306840c0ab1b63c10e1c26bdfef4a0dd843920283cc4e6e70a60f2bd25dc7725f9677bc1cde66379dc28b38e8490f33afb2d10f9980c44c0bfc175d2b6684218f535c92fdd3e18db770a9ccbf91db3c7f0138e6d9e94b9bc8371761e3abed5e5e9b260279cfb238b58ae0d6a01da51c74c2a3ecd62c448bd9f20127f7384587287fa971204234e55b1a856c3e5aaaa620bb799a68fbae08ee132bb61683eba9b0b40dc1e54641cad975b16991cab50af82e3f3985afd19e7427a125f5b4b9878b12a5d2e01c7eedca3bb41c6fc05dccd818bce379d04b1f2f5d43487d39000"
+	challenge := utils.HexToBytes("96302b0f3d7e7864")
+	doc, err := document.SampleDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Mf.Lds1.Dg14 == nil || doc.Mf.Lds1.Dg15 == nil {
+		t.Fatal("sample must support both CA and AA")
+	}
+	for _, tc := range []struct {
+		name             string
+		paceCamCompleted bool
+		response         string
+		wantSuccess      bool
+	}{
+		{"AA only", false, signedResponse, true},
+		{"AA after PACE-CAM", true, signedResponse, true},
+		{"chip rejects AA after PACE-CAM", true, "6985", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var chip iso7816.MockTransceiver
+			chip.AddReqRsp(command, tc.response)
+			nfc := iso7816.NewNfcSession(&chip)
+			callerBuffer := bytes.Clone(challenge)
+			reader, err := NewReader(&MockStatus{}, nfc, EmptyCscaTrustStore(t)).WithAAChallenge(callerBuffer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(callerBuffer) // The APDU must retain the challenge configured above.
+			state := NewReaderState(nil, nil, password.NewPasswordNil())
+			state.docEx.Document.Mf.Lds1.Dg15 = doc.Mf.Lds1.Dg15
+			session := &state.docEx.Session
+			if tc.paceCamCompleted {
+				session.PaceCamResult = &document.PaceCamResult{Success: true}
+				state.docEx.Document.Mf.Lds1.Dg14 = doc.Mf.Lds1.Dg14
+			}
+			if err := performChipAuthentication(reader, state); err != nil {
+				t.Fatal(err)
+			}
+			entries := nfc.ApduLog().Entries
+			if len(entries) != 1 || !bytes.Equal(entries[0].Tx, utils.HexToBytes(command)) {
+				t.Fatalf("expected only INTERNAL AUTHENTICATE with the caller's challenge, got %v", entries)
+			}
+			if session.ChipAuthResult != nil || session.ChipAuthErr != nil {
+				t.Fatalf("unexpected CA result %v, error %v", session.ChipAuthResult, session.ChipAuthErr)
+			}
+			result := session.ActiveAuthResult
+			if result == nil || result.Success != tc.wantSuccess {
+				t.Fatalf("AA result = %v, want success %t (error %v)", result, tc.wantSuccess, session.ActiveAuthErr)
+			}
+			if tc.wantSuccess {
+				if session.ActiveAuthErr != nil || result.Evidence == nil || !bytes.Equal(result.Evidence.Nonce, challenge) {
+					t.Fatalf("expected AA evidence for challenge %x, got %v, error %v", challenge, result.Evidence, session.ActiveAuthErr)
+				}
+			} else if session.ActiveAuthErr == nil || !strings.Contains(session.ActiveAuthErr.Error(), tc.response) || result.Evidence != nil {
+				t.Fatalf("expected chip rejection without AA evidence, got %v, error %v", result.Evidence, session.ActiveAuthErr)
+			}
+		})
+	}
+}
+
+func TestReaderAttemptsCAAfterAARejection(t *testing.T) {
+	doc, err := document.SampleDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const aaCommand = "008800000896302b0f3d7e786400"
+	// The sample DG14 advertises ECDH-AES-256 without a key ID.
+	const caCommand = "002241a40c800a04007f00070202030204"
+	var chip iso7816.MockTransceiver
+	chip.AddReqRsp(aaCommand, "6985")
+	chip.AddReqRsp(caCommand, "6a80")
+	nfc := iso7816.NewNfcSession(&chip)
+	r, err := NewReader(&MockStatus{}, nfc, EmptyCscaTrustStore(t)).WithAAChallenge(utils.HexToBytes("96302b0f3d7e7864"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := NewReaderState(nil, nil, password.NewPasswordNil())
+	state.docEx.Document = *doc
+	if err := performChipAuthentication(r, state); err != nil {
+		t.Fatal(err)
+	}
+	entries := nfc.ApduLog().Entries
+	if len(entries) != 2 || !bytes.Equal(entries[0].Tx, utils.HexToBytes(aaCommand)) || !bytes.Equal(entries[1].Tx, utils.HexToBytes(caCommand)) {
+		t.Fatal("expected INTERNAL AUTHENTICATE followed by CA MSE:Set AT")
+	}
+	session := state.docEx.Session
+	if session.ActiveAuthErr == nil || !strings.Contains(session.ActiveAuthErr.Error(), "Status:6985") || session.ActiveAuthResult == nil || session.ActiveAuthResult.Success {
+		t.Fatalf("expected the AA rejection to be retained, got %v", session.ActiveAuthErr)
+	}
+	if session.ChipAuthErr == nil || !strings.Contains(session.ChipAuthErr.Error(), "Status:6a80") || session.ChipAuthResult == nil || session.ChipAuthResult.Success {
+		t.Fatalf("expected the CA rejection to be retained, got %v", session.ChipAuthErr)
+	}
+}
+
 func TestPerformChipAuthenticationForEmptyDocument(t *testing.T) {
 	// note: nothing in the document suggests CA/AA are supported, so they will be silently skipped
 
@@ -703,9 +1092,7 @@ func TestPerformChipAuthenticationForEmptyDocument(t *testing.T) {
 	var password *password.Password = password.NewPasswordNil()
 	var state *ReaderState = NewReaderState(nil, nil, password)
 
-	var err error
-
-	err = performChipAuthentication(reader, state)
+	err := performChipAuthentication(reader, state)
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -824,9 +1211,7 @@ func TestVerifyDocumentEmptyDocErr(t *testing.T) {
 	var password *password.Password = password.NewPasswordNil()
 	var state *ReaderState = NewReaderState(nil, nil, password)
 
-	var err error
-
-	err = verifyDocument(reader, state)
+	err := verifyDocument(reader, state)
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -1028,6 +1413,18 @@ func TestRequireAuthenticDocumentChipRejectsAuth(t *testing.T) {
 	}
 }
 
+// DG14 of a German document, listing PACE-GM and PACE-CAM, with CA and TA (as in
+// chipauth.TestChipAuthDE).
+var dg14PaceCam = utils.HexToBytes("6E82019A31820196300D060804007F00070202020201013012060A04007F0007020204020202010202010D3012060A04007F0007020204060202010202010D3013060A04007F00070202030202020101020200C330820146060904007F000702020102308201333081EC06072A8648CE3D02013081E0020101302C06072A8648CE3D0101022100A9FB57DBA1EEA9BC3E660A909D838D726E3BF623D52620282013481D1F6E5377304404207D5A0975FC2C3057EEF67530417AFFE7FB8055C126DC5C6CE94A4B44F330B5D9042026DC5C6CE94A4B44F330B5D9BBD77CBF958416295CF7E1CE6BCCDC18FF8C07B60441048BD2AEB9CB7E57CB2C4B482FFC81B7AFB9DE27E1E3BD23C23A4453BD9ACE3262547EF835C3DAC4FD97F8461A14611DC9C27745132DED8E545C1D54C72F046997022100A9FB57DBA1EEA9BC3E660A909D838D718C397AA3B561A6F7901E0E82974856A7020101034200047036BC5D0BCF31913B59103BB6F2C0C98C99EF4C19B9517340B76BFE4EE2194C76C3F3314E021D4B092DB5A32AB7D6E297F2FBEAE45AA28DEFC4DA750FEAD54E020200C3")
+
+// DG14 of an Austrian passport, listing PACE-GM only, with CA and TA (as in
+// document.TestNewDG14AT).
+var dg14PaceGm = utils.HexToBytes("6e82017e3182017a300d060804007f0007020202020101300f060a04007f000702020302020201013012060a04007f0007020204020202010202010d30820142060904007f000702020102308201333081ec06072a8648ce3d02013081e0020101302c06072a8648ce3d0101022100a9fb57dba1eea9bc3e660a909d838d726e3bf623d52620282013481d1f6e5377304404207d5a0975fc2c3057eef67530417affe7fb8055c126dc5c6ce94a4b44f330b5d9042026dc5c6ce94a4b44f330b5d9bbd77cbf958416295cf7e1ce6bccdc18ff8c07b60441048bd2aeb9cb7e57cb2c4b482ffc81b7afb9de27e1e3bd23c23a4453bd9ace3262547ef835c3dac4fd97f8461a14611dc9c27745132ded8e545c1d54c72f046997022100a9fb57dba1eea9bc3e660a909d838d718c397aa3b561a6f7901e0e82974856a7020101034200041983917269ac877c0b61544c2c022000d2a5aba723e2d80141e648b40911dc3459761f27480e4b57181a53d8fe1190ea86c939ac14363178caffc621f0f905c3")
+
+// dg14PaceCamUnknown is dg14PaceCam with its PACE-CAM entry moved to 0.4.0.127.0.7.2.2.4.6.5, an
+// OID under id-PACE-ECDH-CAM that gmrtd does not know.
+var dg14PaceCamUnknown = bytes.Replace(dg14PaceCam, utils.HexToBytes("04007F00070202040602"), utils.HexToBytes("04007F00070202040605"), 1)
+
 func TestCheckAuthenticDocument(t *testing.T) {
 	aaErr := errors.New("AA failed")
 	caErr := errors.New("CA failed")
@@ -1036,9 +1433,12 @@ func TestCheckAuthenticDocument(t *testing.T) {
 	verifyErr := errors.New("Document.Verify failed")
 
 	testCases := []struct {
-		name    string
-		setup   func(s *document.Session)
-		wantErr []error // nil: expect success
+		name     string
+		dg14     []byte // nil: no DG14
+		skipPace bool
+		setup    func(s *document.Session)
+		wantErr  []error // nil: expect success
+		wantMsg  string  // "": not checked
 	}{
 		{
 			name:  "no chip authentication offered",
@@ -1138,12 +1538,105 @@ func TestCheckAuthenticDocument(t *testing.T) {
 			},
 			wantErr: []error{ErrDocumentNotAuthentic, verifyErr},
 		},
+		{
+			// e.g. a clone without PACE-CAM in EF.CardAccess, or without EF.CardAccess
+			name:    "DG14 lists PACE-CAM but the read did not perform it",
+			dg14:    dg14PaceCam,
+			setup:   func(_ *document.Session) {},
+			wantErr: []error{ErrDocumentNotAuthentic},
+			wantMsg: "EF.CardAccess not found",
+		},
+		{
+			// e.g. EF.CardAccess lists PACE-CAM with parameters gmrtd does not support
+			name: "DG14 lists PACE-CAM and PACE is unsupported locally",
+			dg14: dg14PaceCam,
+			setup: func(s *document.Session) {
+				s.PaceResult, s.PaceErr = &document.PaceResult{Success: false}, fmt.Errorf("[DoPACE] %w", pace.ErrPACEUnsupportedLocally)
+			},
+			wantErr: []error{ErrDocumentNotAuthentic, pace.ErrPACEUnsupportedLocally},
+		},
+		{
+			// e.g. a clone that left PACE-CAM out of EF.CardAccess
+			name: "DG14 lists PACE-CAM and PACE-GM was used",
+			dg14: dg14PaceCam,
+			setup: func(s *document.Session) {
+				s.PaceResult = &document.PaceResult{Success: true, Oid: oid.OidPaceEcdhGmAesCbcCmac128}
+			},
+			wantErr: []error{ErrDocumentNotAuthentic},
+			wantMsg: "PACE used id-PACE-ECDH-GM-AES-CBC-CMAC-128",
+		},
+		{
+			name: "DG14 lists a PACE-CAM OID gmrtd does not know",
+			dg14: dg14PaceCamUnknown,
+			setup: func(s *document.Session) {
+				s.PaceResult, s.PaceErr = &document.PaceResult{Success: false}, fmt.Errorf("[DoPACE] %w", pace.ErrPACEUnsupportedLocally)
+			},
+			wantErr: []error{ErrDocumentNotAuthentic, pace.ErrPACEUnsupportedLocally},
+		},
+		{
+			name: "DG14 lists PACE-CAM and PACE-CAM succeeds",
+			dg14: dg14PaceCam,
+			setup: func(s *document.Session) {
+				s.PaceCamResult = &document.PaceCamResult{Success: true}
+			},
+		},
+		{
+			name: "DG14 lists PACE-CAM and CA succeeds after PACE-GM",
+			dg14: dg14PaceCam,
+			setup: func(s *document.Session) {
+				s.PaceResult = &document.PaceResult{Success: true, Oid: oid.OidPaceEcdhGmAesCbcCmac128}
+				s.ChipAuthResult = &document.ChipAuthResult{Success: true}
+			},
+		},
+		{
+			name: "DG14 lists PACE-CAM and AA succeeds",
+			dg14: dg14PaceCam,
+			setup: func(s *document.Session) {
+				s.ActiveAuthResult = &document.ActiveAuthResult{Success: true}
+			},
+		},
+		{
+			name: "DG14 lists PACE-CAM and CA fails",
+			dg14: dg14PaceCam,
+			setup: func(s *document.Session) {
+				s.ChipAuthResult, s.ChipAuthErr = &document.ChipAuthResult{Success: false}, caErr
+			},
+			wantErr: []error{ErrDocumentNotAuthentic, caErr},
+		},
+		{
+			name:     "DG14 lists PACE-CAM and PACE is skipped",
+			dg14:     dg14PaceCam,
+			skipPace: true,
+			setup:    func(_ *document.Session) {},
+		},
+		{
+			name:     "DG14 lists PACE-CAM, PACE is skipped and CA fails",
+			dg14:     dg14PaceCam,
+			skipPace: true,
+			setup: func(s *document.Session) {
+				s.ChipAuthResult, s.ChipAuthErr = &document.ChipAuthResult{Success: false}, caErr
+			},
+			wantErr: []error{ErrDocumentNotAuthentic, caErr},
+		},
+		{
+			name:  "DG14 lists PACE-GM only",
+			dg14:  dg14PaceGm,
+			setup: func(_ *document.Session) {},
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := requireAuthenticReader(t, &PanicTransceiver{P: "no APDUs expected"})
+			if tc.skipPace {
+				reader.SkipPace()
+			}
 			state := trustedState(t)
+			if tc.dg14 != nil {
+				if err := state.docEx.Document.NewDG(14, tc.dg14); err != nil {
+					t.Fatalf("NewDG(14) error: %s", err)
+				}
+			}
 			tc.setup(&state.docEx.Session)
 
 			err := checkAuthenticDocument(reader, state)
@@ -1158,18 +1651,28 @@ func TestCheckAuthenticDocument(t *testing.T) {
 					t.Fatalf("expected error wrapping %q, got: %v", want, err)
 				}
 			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantMsg, err)
+			}
 		})
 	}
 }
 
-// TestRequireAuthenticDocumentRealVerification runs the real Document.Verify and Passive
-// Authentication steps before the check, rather than assuming a Passive Authentication result.
-func TestRequireAuthenticDocumentRealVerification(t *testing.T) {
+func readUKDocument(t *testing.T) *document.Document {
+	t.Helper()
 	ukData, err := os.ReadFile("../verifier/testdata/GBR-099250692.gmrtd")
 	if err != nil {
-		t.Fatalf("ReadFile error: %s", err)
+		t.Fatal(err)
 	}
+	doc, _, err := document.UnmarshalVerifiableDoc(ukData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
 
+func ukDocumentTrustStore(t *testing.T) cms.CertPool {
+	t.Helper()
 	masterList, err := cms.DefaultMasterList()
 	if err != nil {
 		t.Fatalf("DefaultMasterList error: %s", err)
@@ -1181,14 +1684,153 @@ func TestRequireAuthenticDocumentRealVerification(t *testing.T) {
 		t.Fatalf("ukCsca.Add error: %s", err)
 	}
 	masterList.AddCertPool(&ukCsca)
+	return masterList
+}
 
-	ukDocument := func(t *testing.T) *document.Document {
-		doc, _, err := document.UnmarshalVerifiableDoc(ukData)
-		if err != nil {
-			t.Fatalf("UnmarshalVerifiableDoc error: %s", err)
-		}
-		return doc
+func TestReadDocumentSkipsImagesAndVerifiesDG1(t *testing.T) {
+	uk := readUKDocument(t)
+	lds := uk.Mf.Lds1
+	if !lds.Sod.HasDgHash(2) {
+		t.Fatal("expected the signed fixture to reference DG2")
 	}
+	pass, err := password.NewPasswordMrz(lds.Dg1.RawMrz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := &testchip.Files{ByID: map[uint16][]byte{
+		MRTDFileIdEFCOM: lds.Com.RawData,
+		MRTDFileIdEFSOD: lds.Sod.RawData,
+		MRTDFileIdDG1:   lds.Dg1.RawData,
+		MRTDFileIdDG2:   lds.Dg2.RawData,
+	}}
+	nfc := iso7816.NewNfcSession(testchip.NewBAC(t, pass, files))
+	r := NewReader(&MockStatus{}, nfc, ukDocumentTrustStore(t))
+	r.SkipImages()
+	r.RequireAuthenticDocument()
+	got, log, err := r.ReadDocument(pass, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Document.Mf.Lds1.Dg1 == nil || !bytes.Equal(got.Document.Mf.Lds1.Dg1.RawData, lds.Dg1.RawData) || got.Document.Mf.Lds1.Dg2 != nil {
+		t.Fatal("expected the UK DG1 and no DG2")
+	}
+	selectDG1 := utils.HexToBytes("00A4020C020101")
+	selectDG2 := utils.HexToBytes("00A4020C020102")
+	var selectedDG1 bool
+	for _, entry := range log.Entries {
+		if bytes.Equal(entry.Tx, selectDG1) {
+			selectedDG1 = true
+		}
+		if bytes.Equal(entry.Tx, selectDG2) {
+			t.Fatal("reader selected DG2 with SkipImages enabled")
+		}
+	}
+	if !selectedDG1 {
+		t.Fatal("expected the APDU log to contain SELECT DG1")
+	}
+	summary := got.Summary()
+	if !summary.DataTrusted || summary.PassiveAuth == nil || summary.PassiveAuth.Status != document.PASSIVE_AUTH_STATUS_VERIFIED {
+		t.Fatalf("expected trusted data and verified passive authentication, got %v, %+v", summary.DataTrusted, summary.PassiveAuth)
+	}
+}
+
+// TestReadDocumentWithheldFaceImage reads the UK passport from a chip that answers "not found"
+// for DG2, which its EF.SOD lists, as a clone could to hide the holder's face image. Passive
+// Authentication still succeeds, since it only checks the data groups that are present.
+func TestReadDocumentWithheldFaceImage(t *testing.T) {
+	uk := readUKDocument(t)
+	lds := uk.Mf.Lds1
+	pass, err := password.NewPasswordMrz(lds.Dg1.RawMrz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustStore := ukDocumentTrustStore(t)
+
+	for _, requireAuthentic := range []bool{false, true} {
+		t.Run(fmt.Sprintf("RequireAuthenticDocument=%t", requireAuthentic), func(t *testing.T) {
+			files := &testchip.Files{ByID: map[uint16][]byte{
+				MRTDFileIdEFCOM: lds.Com.RawData,
+				MRTDFileIdEFSOD: lds.Sod.RawData,
+				MRTDFileIdDG1:   lds.Dg1.RawData,
+			}}
+			r := NewReader(&MockStatus{}, iso7816.NewNfcSession(testchip.NewBAC(t, pass, files)), trustStore)
+			if requireAuthentic {
+				r.RequireAuthenticDocument()
+			}
+
+			got, _, err := r.ReadDocument(pass, nil, nil)
+			if requireAuthentic != errors.Is(err, ErrDocumentNotAuthentic) || (!requireAuthentic && err != nil) {
+				t.Fatalf("ReadDocument error = %v, want ErrDocumentNotAuthentic: %t", err, requireAuthentic)
+			}
+			if got == nil || got.Document.Mf.Lds1.Dg2 != nil {
+				t.Fatal("expected a document without DG2")
+			}
+			session := got.Session
+			if session.PassiveAuthResult == nil || !session.PassiveAuthResult.Success {
+				t.Fatalf("expected Passive Authentication to succeed for DG1, got %v", session.PassiveAuthErr)
+			}
+			if session.DocumentVerifyErr == nil || !strings.Contains(session.DocumentVerifyErr.Error(), "DG2 listed in EF.SOD but not returned by the chip") {
+				t.Fatalf("DocumentVerifyErr = %v, want it to report the missing DG2", session.DocumentVerifyErr)
+			}
+			if got.Summary().DataTrusted {
+				t.Fatal("trusted a document whose chip withheld DG2")
+			}
+		})
+	}
+}
+
+func TestVerifyImagesRead(t *testing.T) {
+	testCases := []struct {
+		dg         int
+		skipImages bool
+		wantErr    bool
+	}{
+		{dg: 2, wantErr: true},
+		{dg: 7, wantErr: true},
+		{dg: 2, skipImages: true},
+		{dg: 7, skipImages: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(fmt.Sprintf("DG%d/SkipImages=%t", tc.dg, tc.skipImages), func(t *testing.T) {
+			reader := NewReader(&MockStatus{}, iso7816.NewNfcSession(&PanicTransceiver{P: "no APDUs expected"}), EmptyCscaTrustStore(t))
+			if tc.skipImages {
+				reader.SkipImages()
+			}
+			doc, err := document.SampleDocument()
+			if err != nil {
+				t.Fatalf("SampleDocument error: %s", err)
+			}
+			sod := doc.Mf.Lds1.Sod
+			if !sod.HasDgHash(tc.dg) {
+				sod.LdsSecurityObject.DataGroupHashValues = append(sod.LdsSecurityObject.DataGroupHashValues,
+					document.DataGroupHash{DataGroupNumber: tc.dg, DataGroupHashValue: make([]byte, 32)})
+			}
+			if err := reader.verifyImagesRead(doc); err != nil {
+				t.Fatalf("verifyImagesRead with DG%d present: %s", tc.dg, err)
+			}
+
+			if err := doc.NewDG(tc.dg, nil); err != nil {
+				t.Fatalf("NewDG(%d, nil) error: %s", tc.dg, err)
+			}
+			err = reader.verifyImagesRead(doc)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("verifyImagesRead = %v, want nil", err)
+				}
+				return
+			}
+			if want := fmt.Sprintf("DG%d listed in EF.SOD but not returned by the chip", tc.dg); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("verifyImagesRead = %v, want an error containing %q", err, want)
+			}
+		})
+	}
+}
+
+// TestRequireAuthenticDocumentRealVerification runs the real Document.Verify and Passive
+// Authentication steps before the check, rather than assuming a Passive Authentication result.
+func TestRequireAuthenticDocumentRealVerification(t *testing.T) {
+	masterList := ukDocumentTrustStore(t)
 
 	sampleDocument := func(t *testing.T) *document.Document {
 		doc, err := document.SampleDocument()
@@ -1211,14 +1853,14 @@ func TestRequireAuthenticDocumentRealVerification(t *testing.T) {
 		{
 			// trusted data, and the document offers no AA/CA/PACE-CAM
 			name:    "UK passport",
-			doc:     ukDocument,
+			doc:     readUKDocument,
 			session: func(_ *document.Session) {},
 
 			wantDataTrusted: true,
 		},
 		{
 			name: "UK passport with failed chip authentication",
-			doc:  ukDocument,
+			doc:  readUKDocument,
 			session: func(s *document.Session) {
 				s.ActiveAuthResult, s.ActiveAuthErr = &document.ActiveAuthResult{Success: false}, aaErr
 			},
@@ -1261,6 +1903,85 @@ func TestRequireAuthenticDocumentRealVerification(t *testing.T) {
 				if !errors.Is(err, want) {
 					t.Fatalf("expected error wrapping %q, got: %v", want, err)
 				}
+			}
+		})
+	}
+}
+
+func TestReadDocumentStopsAtReservedPACEParameter(t *testing.T) {
+	// The first entry has locally unsupported parameters (32), the second a reserved ID (3).
+	cardAccess := utils.HexToBytes("31283012060a04007f000702020406040201020201203012060a04007f00070202040204020102020103")
+	pass, err := password.NewPasswordMrzi("123456", "100101", "301225")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := &testchip.Files{ByID: map[uint16][]byte{MRTDFileIdCardAccess: cardAccess}}
+	var status MockStatus
+	r := NewReader(&status, iso7816.NewNfcSession(testchip.NewBAC(t, pass, files)), EmptyCscaTrustStore(t))
+	doc, _, err := r.ReadDocument(pass, nil, nil)
+	if !errors.Is(err, pace.ErrPACEParamRFU) {
+		t.Fatalf("expected a reserved PACE parameter error, got %v", err)
+	}
+	if doc == nil || !errors.Is(doc.Session.PaceErr, pace.ErrPACEParamRFU) || doc.Session.BacResult != nil {
+		t.Fatal("expected the PACE error to be recorded and BAC to be skipped")
+	}
+	events := status.Recorded()
+	if len(events) == 0 || events[len(events)-1].Phase != STATUS_PHASE_ACCESS_CONTROL_PACE {
+		t.Fatalf("expected the read to stop at PACE, got phases %v", events)
+	}
+}
+
+func TestReadDocumentBACFallbackAfterPACERejection(t *testing.T) {
+	sample, err := document.SampleDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass, err := password.NewPasswordMrzi("123456", "100101", "301225")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name          string
+		allowFallback bool
+	}{
+		{"default stops at PACE", false},
+		{"opt in completes BAC", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Files advertises PACE but answers MSE:Set AT with 6D00. After BAC,
+			// the simulated chip requires secure messaging for all file reads.
+			files := &testchip.Files{ByID: map[uint16][]byte{
+				MRTDFileIdCardAccess: utils.HexToBytes("31143012060A04007F0007020204020402010202010D"),
+				MRTDFileIdEFSOD:      sample.Mf.Lds1.Sod.RawData,
+				MRTDFileIdDG1:        sample.Mf.Lds1.Dg1.RawData,
+			}}
+			nfc := iso7816.NewNfcSession(testchip.NewBAC(t, pass, files))
+			r := NewReader(&MockStatus{}, nfc, EmptyCscaTrustStore(t))
+			if tc.allowFallback {
+				r.AllowBacFallbackOnPaceError()
+			}
+			doc, _, err := r.ReadDocument(pass, nil, nil)
+			if doc == nil {
+				t.Fatalf("expected a read result, got %v", err)
+			}
+			session := doc.Session
+			if session.PaceResult == nil || session.PaceResult.Success || session.PaceErr == nil || !strings.Contains(session.PaceErr.Error(), "Status:6d00") {
+				t.Fatalf("expected recorded PACE rejection, got %v", session.PaceErr)
+			}
+			if !tc.allowFallback {
+				if !errors.Is(err, session.PaceErr) || session.BacResult != nil || nfc.SM() != nil || doc.Document.Mf.Lds1.Dg1 != nil {
+					t.Fatalf("expected read to stop at PACE, got %v", err)
+				}
+				if last := nfc.LastApdu(); last == nil || !bytes.HasPrefix(last.Tx, utils.HexToBytes("0022C1A4")) {
+					t.Fatal("expected MSE:Set AT to be the last command")
+				}
+				return
+			}
+			if err != nil || session.BacErr != nil || session.BacResult == nil || !session.BacResult.Success || nfc.SM() == nil {
+				t.Fatalf("expected successful BAC fallback, read error=%v, BAC error=%v", err, session.BacErr)
+			}
+			if dg1 := doc.Document.Mf.Lds1.Dg1; dg1 == nil || !bytes.Equal(dg1.RawData, sample.Mf.Lds1.Dg1.RawData) {
+				t.Fatal("expected DG1 from the protected read")
 			}
 		})
 	}

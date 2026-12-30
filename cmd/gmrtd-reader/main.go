@@ -13,6 +13,7 @@ import (
 	"github.com/gmrtd/gmrtd/cms"
 	"github.com/gmrtd/gmrtd/document"
 	"github.com/gmrtd/gmrtd/htmlreport"
+	"github.com/gmrtd/gmrtd/internal/termsafe"
 	"github.com/gmrtd/gmrtd/internal/version"
 	"github.com/gmrtd/gmrtd/iso7816"
 	"github.com/gmrtd/gmrtd/passiveauth"
@@ -28,7 +29,7 @@ type PCSCTransceiver struct {
 
 var _ iso7816.Transceiver = (*PCSCTransceiver)(nil)
 
-func (transceiver *PCSCTransceiver) Transceive(_ int, _ int, _ int, _ int, _ []byte, _ int, encodedData []byte) (rApduBytes []byte) {
+func (transceiver *PCSCTransceiver) Transceive(_, _, _, _ int, _ []byte, _ int, encodedData []byte) (rApduBytes []byte) {
 	rApduBytes, err := transceiver.card.Apdu(encodedData)
 	if err != nil {
 		slog.Error("Transceive", "error", err)
@@ -70,7 +71,7 @@ func cmdParams(args []string) (pass *password.Password, debug bool, opts readOpt
 	skipPaceFlag := fs.Bool("skipPace", false, "Skip PACE")
 	skipImagesFlag := fs.Bool("skipImages", false, "Skip image data groups (DG2, DG7)")
 	allowBacFallbackOnPaceErrorFlag := fs.Bool("allowBacFallbackOnPaceError", false, "Allow BAC after a PACE error (default: fail closed)")
-	requireAuthenticDocumentFlag := fs.Bool("requireAuthenticDocument", false, "Fail unless the data is trusted and, where chip authentication was attempted, at least one method verified")
+	requireAuthenticDocumentFlag := fs.Bool("requireAuthenticDocument", false, "Fail unless the data is trusted and, where the document offers chip authentication, at least one method verified (with -skipPace, PACE-CAM is not checked)")
 	sampleDocFlag := fs.Bool("sampleDoc", false, "Generate the HTML report from static sample data instead of reading a card")
 
 	if err := fs.Parse(args); err != nil {
@@ -339,7 +340,7 @@ func readDocumentFromCard(
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		log.Printf("%s", err)
+		log.Print(termsafe.Escape(err.Error()))
 		os.Exit(1)
 	}
 }

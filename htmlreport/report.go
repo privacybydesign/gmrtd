@@ -1,3 +1,5 @@
+// Package htmlreport renders a document, and optionally the APDU log of its read, as a
+// self-contained HTML report. It is used by the gmrtd-reader and gmrtd-verify tools.
 package htmlreport
 
 import (
@@ -23,6 +25,9 @@ var templateFS embed.FS
 
 type templateData struct {
 	*document.DocumentEx
+	// Summary shadows DocumentEx.Summary, which builds the summary again on every call. The
+	// templates use .Summary dozens of times, so Generate builds it once.
+	Summary    *document.DocumentSummary
 	ApduLog    *iso7816.ApduLog
 	CborBase64 string
 }
@@ -95,7 +100,7 @@ func Generate(documentEx *document.DocumentEx, apduLog *iso7816.ApduLog) (*bytes
 		return nil, fmt.Errorf("[generateDocument] ParseFS error: %w", err)
 	}
 
-	data := &templateData{DocumentEx: documentEx, ApduLog: apduLog}
+	data := &templateData{DocumentEx: documentEx, Summary: documentEx.Summary(), ApduLog: apduLog}
 
 	cborBytes, err := documentEx.ToCbor()
 	if err != nil {

@@ -4,8 +4,13 @@ import (
 	"encoding/asn1"
 	"encoding/json"
 	"fmt"
+
+	"github.com/gmrtd/gmrtd/compromisedkeys"
 )
 
+// Session records the outcome of each step of a document read or offline verification: an
+// error and a result for BAC, PACE, Chip Authentication, Active Authentication and
+// Passive Authentication, and the result of Document.Verify.
 type Session struct {
 	ChipActivationRsp *ChipActivationRsp `json:"chipActivationRsp,omitempty"`
 
@@ -41,18 +46,19 @@ type Session struct {
 // OfflineVerification records how far chip authentication evidence replayed offline can be
 // trusted. It is set by the verifier from its own configuration, never from the evidence file.
 //
-// CA and PACE-CAM evidence only shows the evidence was not modified after capture: whoever
-// captured it knew the terminal's ephemeral private key, so could have produced it without the
-// chip. It therefore only counts when the caller vouches that the capturing reader is trusted.
-// AA evidence proves the chip signed the nonce, but without a verifier-issued challenge the
-// signature may be replayed from an earlier read.
+// CA and PACE-CAM evidence proves nothing by itself: the file holds the terminal's ephemeral
+// private keys, so anyone with the file can change it, and anyone with the document's DG14 or
+// EF.CardSecurity can create evidence that verifies, without the chip. It therefore only counts
+// when the caller vouches that the file came, unaltered, from a reader it trusts. AA evidence
+// proves the chip signed the nonce, but without a verifier-issued challenge the signature may
+// be replayed from an earlier read.
 type OfflineVerification struct {
-	// TrustedSource is the caller's assertion that the evidence was captured by a trusted reader
-	// (e.g. its own kiosk or an attested app), so replayed CA/PACE-CAM/AA evidence is accepted.
+	// TrustedSource is the caller's assertion that the evidence file came, unaltered, from a
+	// trusted reader (e.g. its own kiosk, or an attested app whose exports it authenticates),
+	// so replayed CA/PACE-CAM/AA evidence is accepted.
 	TrustedSource bool `json:"trustedSource"`
 
-	// AAChallengeBound reports that the AA evidence nonce matched a challenge supplied to the
-	// verifier, so the AA signature was produced for this verification.
+	// AAChallengeBound reports that the verifier validated the AA signature over its supplied challenge.
 	AAChallengeBound bool `json:"aaChallengeBound"`
 }
 
@@ -134,21 +140,26 @@ func (session Session) untrustedOfflineChipAuthStatus() ChipAuthStatus {
 	return CHIP_AUTH_STATUS_NONE
 }
 
+// ChipActivationRsp holds the ATR and ATS returned by the chip when it was activated.
 type ChipActivationRsp struct {
 	Atr []byte `json:"atr,omitempty"`
 	Ats []byte `json:"ats,omitempty"`
 }
 
+// BacResult is the outcome of Basic Access Control.
 type BacResult struct {
 	Success bool `json:"success"`
 }
 
+// PaceResult is the outcome of PACE, with the protocol OID and standardised domain
+// parameter ID used.
 type PaceResult struct {
 	Success     bool                  `json:"success"`
 	Oid         asn1.ObjectIdentifier `json:"oid"`
 	ParameterId int                   `json:"parameterId"`
 }
 
+// MarshalJSON encodes the PaceResult with the protocol OID in dotted form.
 func (result PaceResult) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Success     bool   `json:"success"`
@@ -169,6 +180,7 @@ type PaceCamResult struct {
 	Evidence *PaceCamEvidence `json:"evidence,omitempty"`
 }
 
+// MarshalJSON encodes the PaceCamResult and its evidence.
 func (result PaceCamResult) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Success  bool             `json:"success"`
@@ -199,12 +211,11 @@ func (result PaceCamResult) MarshalJSON() ([]byte, error) {
 // include this. Active Authentication, where the passport supports it, provides an
 // equivalent proof via a conventional signature.
 //
-// This evidence is best understood as tamper-detection on material captured by a trusted
-// terminal. Most single-field modifications break the cryptographic chain. Exception:
-// ChipKaPub and EcadIC can be replaced simultaneously by anyone who reads the bundle
-// (see pace.VerifyEvidence for details). It must be paired with Passive Authentication
-// (binding CardSecurity to a CSCA chain) and trust in the capturing terminal for the
-// overall claim to be meaningful.
+// Nor is the evidence tamper-evident: it holds the terminal's ephemeral private keys, so
+// anyone with the bundle can change fields and rebuild a consistent chain (see
+// pace.VerifyEvidence). It only means something when the file came, unaltered, from a
+// reader the verifier trusts, together with Passive Authentication (binding CardSecurity
+// to a CSCA chain).
 //
 // The terminal ephemeral private keys are safe to include: they are generated fresh for
 // each PACE session and carry no value once the session ends.
@@ -221,6 +232,7 @@ type PaceCamEvidence struct {
 	EcadIC      []byte                `json:"ecadIC"`
 }
 
+// MarshalJSON encodes the PaceCamEvidence with the PACE OID in dotted form.
 func (evidence PaceCamEvidence) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		PaceOid     string `json:"paceOid"`
@@ -265,6 +277,7 @@ type ActiveAuthEvidence struct {
 	Signature []byte                `json:"signature"`
 }
 
+// MarshalJSON encodes the ActiveAuthEvidence with the algorithm OID in dotted form.
 func (evidence ActiveAuthEvidence) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Algorithm string `json:"algorithm"`
@@ -277,6 +290,8 @@ func (evidence ActiveAuthEvidence) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// ActiveAuthResult is the outcome of Active Authentication and, if captured, the evidence
+// needed to re-verify it offline.
 type ActiveAuthResult struct {
 	Success  bool                `json:"success"`
 	Evidence *ActiveAuthEvidence `json:"evidence,omitempty"`
@@ -297,10 +312,9 @@ type ActiveAuthResult struct {
 // An offline-verifiable proof of chip key possession would require the chip to produce a
 // signature over a session transcript using skCA_IC — CA does not include this.
 //
-// This evidence is best understood as tamper-detection on material captured by a trusted
-// terminal: any post-capture modification breaks the MAC chain. It must be paired with
-// Passive Authentication (binding DG14 to a CSCA chain) and trust in the capturing
-// terminal for the overall claim to be meaningful.
+// Nor is the evidence tamper-evident: anyone with the bundle can change it and compute a new
+// MAC with TermPri. It only means something when the file came, unaltered, from a reader the
+// verifier trusts, together with Passive Authentication (binding DG14 to a CSCA chain).
 //
 // The terminal ephemeral private key is safe to include: it is generated fresh for each
 // CA session and carries no value once the session ends.
@@ -311,11 +325,15 @@ type ChipAuthEvidence struct {
 	SmSsc      []byte `json:"smSsc,omitempty"`
 }
 
+// ChipAuthResult is the outcome of Chip Authentication and, if captured, the evidence
+// needed to re-check it offline.
 type ChipAuthResult struct {
 	Success  bool              `json:"success"`
 	Evidence *ChipAuthEvidence `json:"evidence,omitempty"`
 }
 
+// ChipAuthStatus identifies which chip authentication protocol, if any, succeeded. See
+// the CHIP_AUTH_STATUS_* constants.
 type ChipAuthStatus int
 
 // intentionally use explicit values instead of iota
@@ -326,6 +344,7 @@ const (
 	CHIP_AUTH_STATUS_AA       = 3
 )
 
+// String returns a readable name for the status, such as "PACE-CAM", or "n/a" for none.
 func (cas ChipAuthStatus) String() string {
 	switch cas {
 	case CHIP_AUTH_STATUS_NONE:
@@ -341,16 +360,28 @@ func (cas ChipAuthStatus) String() string {
 	return fmt.Sprintf("*UnsupportedValue* (cas:%d)", int(cas))
 }
 
+// PassiveAuthResult is the outcome of Passive Authentication. When Success is true, Sod
+// and CardSec hold the certificate chains that verified EF.SOD and EF.CardSecurity, and
+// CardSec is nil if EF.CardSecurity was not present. When Success is false they may be
+// set but empty, or hold a chain that verified before a later check failed.
 type PassiveAuthResult struct {
 	Success bool         `json:"success"`
 	Sod     *PassiveAuth `json:"sod,omitempty"`
 	CardSec *PassiveAuth `json:"cardSec,omitempty"`
+
+	// CompromisedKeyCheck is the check of the verified chains for keys that are known to be
+	// compromised, or nil if no chain verified. Such a key makes Success false, unless the
+	// caller chose to allow it.
+	CompromisedKeyCheck *compromisedkeys.Result `json:"compromisedKeyCheck,omitempty"`
 }
 
+// PassiveAuth holds the certificate chain returned when verifying a signed object, one
+// DER-encoded certificate per entry.
 type PassiveAuth struct {
 	CertChain [][]byte `json:"certChain,omitempty"`
 }
 
+// NewPassiveAuth returns a PassiveAuth holding certChain.
 func NewPassiveAuth(certChain [][]byte) *PassiveAuth {
 	return &PassiveAuth{CertChain: certChain}
 }

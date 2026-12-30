@@ -2,7 +2,6 @@ package pace
 
 import (
 	"crypto/cipher"
-	"crypto/elliptic"
 	"fmt"
 	"log/slog"
 
@@ -54,8 +53,6 @@ func (paceConfig *PaceConfig) computeAuthToken(key, data []byte) ([]byte, error)
 			return nil, fmt.Errorf("[computeAuthToken] ISO9797RetailMacDes error: %w", err)
 		}
 
-		slog.Debug("computeAuthToken", "authToken(CBC)", utils.BytesToHex(authToken))
-
 		return authToken, nil
 	case CMAC:
 		// CMAC-mode with MAC length of 8 bytes
@@ -78,19 +75,26 @@ func (paceConfig *PaceConfig) computeAuthToken(key, data []byte) ([]byte, error)
 			return nil, fmt.Errorf("[computeAuthToken] cmac.Sum error: %w", err)
 		}
 
-		slog.Debug("computeAuthToken", "authToken(CMAC)", utils.BytesToHex(authToken))
-
 		return authToken, nil
 	}
 
 	return nil, fmt.Errorf("[computeAuthToken] Unsupported auth-token alg (%x)", paceConfig.authToken)
 }
 
-func (paceConfig *PaceConfig) computeAuthTokens(ksMac []byte, ec elliptic.Curve, termPub, chipPub *cryptoutils.EcPoint) (tIfd []byte, tIc []byte, err error) {
+func (paceConfig *PaceConfig) computeAuthTokens(ksMac []byte, ec *cryptoutils.Curve, termPub, chipPub *cryptoutils.EcPoint) (tIfd []byte, tIc []byte, err error) {
 	oidBytes := oid.OidBytes(paceConfig.oid)
 
-	tIfdData := encodePubicKeyTemplate7F49(oidBytes, cryptoutils.EncodeX962EcPoint(ec, chipPub))
-	tIcData := encodePubicKeyTemplate7F49(oidBytes, cryptoutils.EncodeX962EcPoint(ec, termPub))
+	chipPubBytes, err := ec.EncodePoint(chipPub)
+	if err != nil {
+		return nil, nil, fmt.Errorf("[computeAuthTokens] chip public-key: %w", err)
+	}
+	termPubBytes, err := ec.EncodePoint(termPub)
+	if err != nil {
+		return nil, nil, fmt.Errorf("[computeAuthTokens] terminal public-key: %w", err)
+	}
+
+	tIfdData := encodePubicKeyTemplate7F49(oidBytes, chipPubBytes)
+	tIcData := encodePubicKeyTemplate7F49(oidBytes, termPubBytes)
 
 	// tIfdData and tIcData are equal only if termPub == chipPub (a reflection attack, where
 	// the chip could echo back tIfd as tIc). keyAgreementGmEcDh already rejects that before

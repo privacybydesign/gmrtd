@@ -209,6 +209,38 @@ func TestRunWithDepsSuccessWithChallenge(t *testing.T) {
 	}
 }
 
+// rsa-aa.gmrtd holds the DG15 and signed nonce from the verifier's RSA AA vector.
+func TestCLIEnforcesRecordedAAChallenge(t *testing.T) {
+	const file = "../../verifier/testdata/rsa-aa.gmrtd"
+	for _, tc := range []struct {
+		name, challenge string
+		wantBound       bool
+	}{
+		{"signed nonce", "96302b0f3d7e7864", true},
+		{"different nonce", "96302b0f3d7e7865", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reported *document.DocumentEx
+			deps := defaultAppDeps()
+			deps.generateDocument = func(doc *document.DocumentEx, _ *iso7816.ApduLog) (*bytes.Buffer, error) {
+				reported = doc
+				return new(bytes.Buffer), nil
+			}
+			deps.openBrowser = func(io.Reader) error { return nil }
+			err := runWithDeps([]string{"-file", file, "-challenge", tc.challenge}, deps)
+			if !tc.wantBound {
+				if err == nil || !strings.Contains(err.Error(), "AA nonce mismatch") || reported != nil {
+					t.Fatalf("expected nonce mismatch before reporting, got report=%t, err=%v", reported != nil, err)
+				}
+				return
+			}
+			if err != nil || reported == nil || reported.Session.Offline == nil || !reported.Session.Offline.AAChallengeBound {
+				t.Fatalf("expected report with bound challenge, got err=%v", err)
+			}
+		})
+	}
+}
+
 func TestRunWithDepsCmdParamsError(t *testing.T) {
 	err := runWithDeps([]string{}, makeDeps(nil))
 	if err == nil {
@@ -335,6 +367,52 @@ func TestReadCborFile(t *testing.T) {
 			t.Fatal("expected error for missing file")
 		}
 	})
+
+	t.Run("stdin closed before read", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "stdin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		stdin := os.Stdin
+		os.Stdin = f
+		t.Cleanup(func() { os.Stdin = stdin })
+
+		data, err := readCborFile("-")
+		if !errors.Is(err, os.ErrClosed) || data != nil {
+			t.Fatalf("closed stdin: got %d bytes, err = %v", len(data), err)
+		}
+	})
+}
+
+func TestReadCborFileSizeLimit(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "*.cbor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(document.MaxCBORSize); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := readCborFile(f.Name()); err != nil || len(data) != document.MaxCBORSize {
+		t.Fatalf("input at limit: read %d bytes, err = %v", len(data), err)
+	}
+	if err := f.Truncate(document.MaxCBORSize + 1024); err != nil {
+		t.Fatal(err)
+	}
+	stdin := os.Stdin
+	os.Stdin = f
+	defer func() { os.Stdin = stdin }()
+	for _, path := range []string{f.Name(), "-"} {
+		if data, err := readCborFile(path); !errors.Is(err, document.ErrCBORTooLarge) || data != nil {
+			t.Fatalf("oversized input %q: read %d bytes, err = %v", path, len(data), err)
+		}
+	}
+	if pos, err := f.Seek(0, io.SeekCurrent); err != nil || pos != document.MaxCBORSize+1 {
+		t.Fatalf("stdin read position = %d, err = %v", pos, err)
+	}
 }
 
 func TestVerifyDocument(t *testing.T) {

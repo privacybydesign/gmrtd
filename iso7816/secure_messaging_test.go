@@ -3,9 +3,12 @@ package iso7816
 import (
 	"bytes"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gmrtd/gmrtd/cryptoutils"
+	"github.com/gmrtd/gmrtd/internal/testlog"
+	"github.com/gmrtd/gmrtd/tlv"
 	"github.com/gmrtd/gmrtd/utils"
 )
 
@@ -322,6 +325,16 @@ func TestSecureMessageEncode(t *testing.T) {
 		expEncCApdu []byte
 	}{
 		{
+			// Odd READ BINARY, offset 0x8000. Expected bytes independently computed with OpenSSL AES-CBC and CMAC.
+			alg:         cryptoutils.AES,
+			ksEnc:       utils.HexToBytes("cc86415f2ed7e8fd663b754265695ae1"),
+			ksMac:       utils.HexToBytes("581e84b8ee06c4d3eee30461498d7fb3"),
+			ssc:         utils.HexToBytes("000000000000000000000000000000ba"),
+			cApdu:       NewCApdu(0, 0xB1, 0, 0, utils.HexToBytes("54028000"), 4),
+			expSsc:      utils.HexToBytes("000000000000000000000000000000bb"),
+			expEncCApdu: utils.HexToBytes("0cb100001f8510c5a336d85279c04670501af40e8b245d9701048e0813eb22fa6bd4c35e00"),
+		},
+		{
 			// SELECT EF.COM (cAPDU)
 			alg:         cryptoutils.TDES,
 			ksEnc:       utils.HexToBytes("979EC13B1CBFE9DCD01AB0FED307EAE5"),
@@ -383,6 +396,16 @@ func TestSecureMessageDecode(t *testing.T) {
 		expRApdu   *RApdu
 	}{
 		{
+			// Matching DO85 response to the odd READ BINARY vector in TestSecureMessageEncode.
+			alg:        cryptoutils.AES,
+			ksEnc:      utils.HexToBytes("cc86415f2ed7e8fd663b754265695ae1"),
+			ksMac:      utils.HexToBytes("581e84b8ee06c4d3eee30461498d7fb3"),
+			ssc:        utils.HexToBytes("000000000000000000000000000000bb"),
+			rApduBytes: utils.HexToBytes("85102f658f0cbdc82a464ce0da4923f24a89990290008e0816472f37efb08a559000"),
+			expSsc:     utils.HexToBytes("000000000000000000000000000000bc"),
+			expRApdu:   NewRApdu(0x9000, utils.HexToBytes("5302abcd")),
+		},
+		{
 			// SELECT EF.COM (rAPDU)
 			alg:        cryptoutils.TDES,
 			ksEnc:      utils.HexToBytes("979EC13B1CBFE9DCD01AB0FED307EAE5"),
@@ -433,6 +456,69 @@ func TestSecureMessageDecode(t *testing.T) {
 	}
 }
 
+// A chip whose response is correctly MACed but whose decrypted data is not padded must not have
+// that plaintext (file contents, e.g. the holder's MRZ) copied into the error or the debug log.
+func TestSecureMessageDecodeBadPaddingOmitsPlaintext(t *testing.T) {
+	logs := testlog.CaptureDebug(t)
+	sm, err := NewSecureMessaging(cryptoutils.TDES, utils.HexToBytes("979EC13B1CBFE9DCD01AB0FED307EAE5"), utils.HexToBytes("F1CB1F1FB5ADF208806B89DC579DC1F8"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := utils.HexToBytes("887022120C06C227")
+	if err := sm.SetSSC(start); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build the response the chip would send at the next SSC: block-aligned plaintext with no
+	// ISO 9797-1 padding, encrypted in DO87 and covered by a valid MAC.
+	plain := []byte("P<UTOERIKSSON<<A")
+	sm.sscIncrement()
+	encrypted, err := sm.cbcCrypt(plain, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nodes tlv.TlvNodes
+	nodes.AddNode(tlv.NewTlvSimpleNode(0x87, append([]byte{0x01}, encrypted...)))
+	nodes.AddNode(tlv.NewTlvSimpleNode(0x99, utils.HexToBytes("9000")))
+	mac, err := sm.generateMac(sm.cryptoPad(generateMacDataForSmRApduTlv(&nodes, sm.ssc)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes.AddNode(tlv.NewTlvSimpleNode(0x8E, mac))
+	if err := sm.SetSSC(start); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = sm.Decode(append(nodes.Encode(), 0x90, 0x00))
+	if err == nil || !strings.Contains(err.Error(), "not padded") {
+		t.Fatalf("expected a padding error after the MAC verified, got %v", err)
+	}
+	testlog.AssertNoSecrets(t, logs.String()+"\n"+err.Error(), map[string]string{
+		"plaintext (hex)":   utils.BytesToHex(plain),
+		"plaintext (ascii)": string(plain),
+	})
+}
+
+func TestSecureMessageDecodeIncorrectMAC(t *testing.T) {
+	logs := testlog.CaptureDebug(t)
+	sm, err := NewSecureMessaging(cryptoutils.TDES, utils.HexToBytes("979EC13B1CBFE9DCD01AB0FED307EAE5"), utils.HexToBytes("F1CB1F1FB5ADF208806B89DC579DC1F8"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.SetSSC(utils.HexToBytes("887022120C06C227")); err != nil {
+		t.Fatal(err)
+	}
+	const receivedMAC = "0123456789ABCDEF"
+	_, err = sm.Decode(utils.HexToBytes("990290008E08" + receivedMAC + "9000"))
+	if err == nil || !strings.Contains(err.Error(), "MAC mismatch") {
+		t.Fatal("expected MAC verification to fail")
+	}
+	testlog.AssertNoSecrets(t, logs.String()+"\n"+err.Error(), map[string]string{
+		"expected MAC": "FA855A5D4C50A8ED",
+		"received MAC": receivedMAC,
+	})
+}
+
 func TestSecureMessageDecodeErrors(t *testing.T) {
 	testCases := []struct {
 		name          string
@@ -469,15 +555,6 @@ func TestSecureMessageDecodeErrors(t *testing.T) {
 			ssc:           utils.HexToBytes("887022120C06C227"),
 			rApduBytes:    utils.HexToBytes("990290009000"),
 			errorContains: "tag 0x8E must be present",
-		},
-		{
-			name:          "R-Apdu has incorrect MAC",
-			alg:           cryptoutils.TDES,
-			ksEnc:         utils.HexToBytes("979EC13B1CBFE9DCD01AB0FED307EAE5"),
-			ksMac:         utils.HexToBytes("F1CB1F1FB5ADF208806B89DC579DC1F8"),
-			ssc:           utils.HexToBytes("887022120C06C227"),
-			rApduBytes:    utils.HexToBytes("990290008E080123456789ABCDEF9000"),
-			errorContains: "verify MAC error",
 		},
 		{
 			name:          "R-Apdu status differs to protected status (tag:99) - 9000(unprotected) vs 6200(protected)",
@@ -611,7 +688,7 @@ func TestDecodeSmRApduData(t *testing.T) {
 
 			var actData []byte
 
-			actData, err = sm.decodeSmRApduData(tc.encodedData)
+			actData, err = sm.decodeSmRApduData(0x87, tc.encodedData)
 			if tc.wantErr && err == nil {
 				t.Fatalf("Expected error")
 			} else if !tc.wantErr && err != nil {
