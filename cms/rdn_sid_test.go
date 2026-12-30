@@ -2,7 +2,9 @@ package cms
 
 import (
 	"encoding/asn1"
+	"fmt"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/gmrtd/gmrtd/oid"
@@ -225,6 +227,57 @@ func TestRDNSequenceEqualDifferentValueStillUnequal(t *testing.T) {
 	}
 }
 
+// Repeated attributes must be matched one to one, not just found somewhere in the other name.
+func TestRDNSequenceEqualRepeatedAttributes(t *testing.T) {
+	t.Parallel()
+	a := RDNSequence{RelativeDistinguishedNameSET{
+		makeAttr(oid.OidOrganizationName, "bund"), makeAttr(oid.OidOrganizationName, "bund"), makeAttr(oid.OidCountryName, "DE"),
+	}}
+	b := RDNSequence{RelativeDistinguishedNameSET{
+		makeAttr(oid.OidOrganizationName, "bund"), makeAttr(oid.OidCountryName, "DE"), makeAttr(oid.OidCountryName, "DE"),
+	}}
+	if a.Equal(b) || b.Equal(a) {
+		t.Fatal("names repeating different attributes must not be equal")
+	}
+	if !a.Equal(a) {
+		t.Fatal("a name must equal itself")
+	}
+}
+
+// Values that are not strings are compared by their encoding.
+func TestRDNSequenceEqualNonStringValue(t *testing.T) {
+	t.Parallel()
+	integer := func(content byte) RDNSequence {
+		return RDNSequence{RelativeDistinguishedNameSET{makeAttrTagged(oid.OidCommonName, asn1.TagInteger, []byte{content})}}
+	}
+	if !integer(1).Equal(integer(1)) {
+		t.Fatal("identical encodings should be equal")
+	}
+	if integer(1).Equal(integer(2)) {
+		t.Fatal("different encodings must not be equal")
+	}
+}
+
+// Names with thousands of attributes in a different order, case and spacing still match, and
+// one changed value still makes them differ. Comparing them used to take time quadratic in
+// the number of attributes.
+func TestRDNSequenceEqualManyAttributes(t *testing.T) {
+	t.Parallel()
+	const n = 3000
+	var a, b RelativeDistinguishedNameSET
+	for i := range n {
+		a = append(a, makeAttr(oid.OidOrganizationName, fmt.Sprintf("unit %d", i)))
+		b = append(b, makeAttr(oid.OidOrganizationName, fmt.Sprintf("UNIT  %d", n-1-i)))
+	}
+	if !(RDNSequence{a}).Equal(RDNSequence{b}) {
+		t.Fatal("names with the same attributes in a different order, case and spacing should be equal")
+	}
+	b[0] = makeAttr(oid.OidOrganizationName, "unit x")
+	if (RDNSequence{a}).Equal(RDNSequence{b}) {
+		t.Fatal("names with one different value must not be equal")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // RDNSequence.Flatten
 // ---------------------------------------------------------------------------
@@ -368,7 +421,7 @@ func TestSelectCertificateUnsupportedSIDTag(t *testing.T) {
 	}
 
 	si := &sd.SignerInfos[0]
-	cert, err := si.selectCertificate(sd)
+	cert, err := si.selectCertificate(mustEmbeddedCertificates(t, sd))
 	if err == nil {
 		t.Fatal("expected error for unsupported SID tag")
 	}
@@ -412,7 +465,7 @@ func TestSelectCertificateIssuerSerialNoMatchFallsBackToSoleCert(t *testing.T) {
 	}
 
 	si := &sd.SignerInfos[0]
-	cert, err := si.selectCertificate(sd)
+	cert, err := si.selectCertificate(mustEmbeddedCertificates(t, sd))
 	if err != nil {
 		t.Fatalf("expected fallback to the sole embedded cert, got error: %v", err)
 	}
@@ -448,7 +501,7 @@ func TestSelectCertificateMalformedIssuerSerial(t *testing.T) {
 	}
 
 	si := &sd.SignerInfos[0]
-	cert, err := si.selectCertificate(sd)
+	cert, err := si.selectCertificate(mustEmbeddedCertificates(t, sd))
 	if err == nil {
 		t.Fatal("expected error for malformed IssuerAndSerialNumber")
 	}
@@ -474,6 +527,48 @@ func TestByIssuerAndSerialMalformedInput(t *testing.T) {
 	}
 	if got := err.Error(); !contains(got, "unmarshal IssuerAndSerialNumber") {
 		t.Fatalf("unexpected error message: %s", got)
+	}
+}
+
+func TestByIssuerAndSerialChecksAttributeType(t *testing.T) {
+	var pool GenericCertPool
+	if err := pool.Add(de_masterListRootCA); err != nil {
+		t.Fatal(err)
+	}
+	cert := pool.All()[0]
+	for _, tc := range []struct {
+		name       string
+		class, tag int
+		wantCount  int
+	}{
+		{"UTF8String", asn1.ClassUniversal, asn1.TagUTF8String, 1},
+		{"context-specific tag with UTF8String number", asn1.ClassContextSpecific, asn1.TagUTF8String, 0},
+		{"OCTET STRING", asn1.ClassUniversal, asn1.TagOctetString, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issuer, err := cert.TbsCertificate.IssuerRDN()
+			if err != nil {
+				t.Fatal(err)
+			}
+			attr := &(*issuer)[0][0]
+			if !attr.Type.Equal(oid.OidCountryName) || string(attr.Values.Bytes) != "DE" {
+				t.Fatal("expected the German root's first issuer attribute to be its country")
+			}
+			// Clear the cached DER so Marshal uses the replacement class and tag.
+			attr.Raw = nil
+			attr.Values = asn1.RawValue{Class: tc.class, Tag: tc.tag, Bytes: attr.Values.Bytes}
+			sid, err := asn1.Marshal(struct {
+				Issuer RDNSequence
+				Serial *big.Int
+			}{*issuer, cert.TbsCertificate.SerialNumber})
+			if err != nil {
+				t.Fatal(err)
+			}
+			matches, err := pool.ByIssuerAndSerial(sid)
+			if err != nil || len(matches) != tc.wantCount {
+				t.Errorf("ByIssuerAndSerial returned %d certificates, err %v, want %d", len(matches), err, tc.wantCount)
+			}
+		})
 	}
 }
 
@@ -592,4 +687,29 @@ func containsImpl(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+func TestSignedDataRejectsUnreadableSIDIssuer(t *testing.T) {
+	sd, err := ParseSignedData(utils.HexToBytes(atSODHex))
+	if err != nil {
+		t.Fatal(err)
+	}
+	certs, err := ParseCertificates(sd.Certificates.Bytes)
+	if err != nil || len(certs) != 1 || len(sd.SignerInfos) != 1 {
+		t.Fatalf("expected one embedded certificate and signer: %v", err)
+	}
+	sid, err := asn1.Marshal(struct {
+		Issuer asn1.RawValue
+		Serial *big.Int
+	}{asn1.RawValue{Tag: asn1.TagNull}, certs[0].TbsCertificate.SerialNumber})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := asn1.Unmarshal(sid, &sd.SignerInfos[0].Sid); err != nil {
+		t.Fatal(err)
+	}
+	chain, err := sd.Verify(&GenericCertPool{})
+	if chain != nil || err == nil || !strings.Contains(err.Error(), "parse SID issuer RDN") {
+		t.Fatalf("expected issuer-name error and no chain, got %d certificates, err=%v", len(chain), err)
+	}
 }

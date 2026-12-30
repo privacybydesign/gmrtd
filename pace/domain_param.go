@@ -1,24 +1,33 @@
 package pace
 
 import (
-	"crypto/elliptic"
 	"errors"
 	"fmt"
 
 	"github.com/gmrtd/gmrtd/cryptoutils"
-	"github.com/osanderson/brainpool"
 )
 
+// DomainParams holds the standardised PACE domain parameters selected by a PACEInfo
+// ParameterId (ICAO Doc 9303 Part 11 s9.5.1). Its fields are internal to the package.
 type DomainParams struct {
 	id     int
 	isECDH bool
-	ec     elliptic.Curve
+	ec     *cryptoutils.Curve
 }
 
 var (
-	ErrPACEParamRFU            = errors.New("PACE parameter is RFU")
+	// ErrPACEParamRFU is returned for a standardised domain parameter ID reserved for future
+	// use (3-7, 19-31). DoPACE treats it as a non-conformant entry, not a local limitation.
+	ErrPACEParamRFU = errors.New("PACE parameter is RFU")
+
+	// ErrPACEParamNotImplemented is returned for a standardised domain parameter ID this
+	// package recognises but does not implement (the MODP groups 0-2). DoPACE reports it
+	// wrapped in ErrPACEUnsupportedLocally.
 	ErrPACEParamNotImplemented = errors.New("PACE parameter is recognised but not implemented")
-	ErrPACEParamUnsupported    = errors.New("PACE parameter is unsupported")
+
+	// ErrPACEParamUnsupported is returned for a domain parameter ID outside the standardised
+	// range (e.g. proprietary). DoPACE reports it wrapped in ErrPACEUnsupportedLocally.
+	ErrPACEParamUnsupported = errors.New("PACE parameter is unsupported")
 
 	// ErrPACEUnsupportedLocally marks a PACE configuration advertised by the chip that this
 	// reader cannot perform: no PACE protocol OID it implements, or domain parameters that are
@@ -43,67 +52,67 @@ func standardisedDomainParams(paramId int) (*DomainParams, error) {
 		return &DomainParams{
 			id:     paramId,
 			isECDH: true,
-			ec:     cryptoutils.EllipticP192()}, nil
+			ec:     cryptoutils.P192()}, nil
 	case 9:
 		// Brainpool P192r1
 		return &DomainParams{
 			id:     paramId,
 			isECDH: true,
-			ec:     brainpool.P192r1()}, nil
+			ec:     cryptoutils.BrainpoolP192r1()}, nil
 	case 10:
 		// NIST P-224 (secp224r1)
 		return &DomainParams{
 			id:     paramId,
 			isECDH: true,
-			ec:     elliptic.P224()}, nil
+			ec:     cryptoutils.P224()}, nil
 	case 11:
 		// Brainpool P224r1
 		return &DomainParams{
 			id:     paramId,
 			isECDH: true,
-			ec:     brainpool.P224r1()}, nil
+			ec:     cryptoutils.BrainpoolP224r1()}, nil
 	case 12:
 		// NIST P-256 (secp256r1)
 		return &DomainParams{
 			id:     paramId,
 			isECDH: true,
-			ec:     elliptic.P256()}, nil
+			ec:     cryptoutils.P256()}, nil
 	case 13:
 		// Brainpool P256r1
 		return &DomainParams{
 			id:     paramId,
 			isECDH: true,
-			ec:     brainpool.P256r1()}, nil
+			ec:     cryptoutils.BrainpoolP256r1()}, nil
 	case 14:
 		// Brainpool P320r1
 		return &DomainParams{
 			id:     paramId,
 			isECDH: true,
-			ec:     brainpool.P320r1()}, nil
+			ec:     cryptoutils.BrainpoolP320r1()}, nil
 	case 15:
 		// NIST P-384 (secp384r1)
 		return &DomainParams{
 			id:     paramId,
 			isECDH: true,
-			ec:     elliptic.P384()}, nil
+			ec:     cryptoutils.P384()}, nil
 	case 16:
 		// Brainpool P384r1
 		return &DomainParams{
 			id:     paramId,
 			isECDH: true,
-			ec:     brainpool.P384r1()}, nil
+			ec:     cryptoutils.BrainpoolP384r1()}, nil
 	case 17:
 		// Brainpool P512r1
 		return &DomainParams{
 			id:     paramId,
 			isECDH: true,
-			ec:     brainpool.P512r1()}, nil
+			ec:     cryptoutils.BrainpoolP512r1()}, nil
 	case 18:
 		// NIST P-521 (secp521r1)
 		return &DomainParams{
 			id:     paramId,
 			isECDH: true,
-			ec:     elliptic.P521()}, nil
+			ec:     cryptoutils.P521()}, nil
 	default:
 		return nil, fmt.Errorf("%w: %d", ErrPACEParamUnsupported, paramId)
 	}

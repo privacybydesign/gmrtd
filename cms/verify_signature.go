@@ -1,8 +1,6 @@
 package cms
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rsa"
 	"encoding/asn1"
 	"fmt"
@@ -17,7 +15,7 @@ import (
 var (
 	asn1DecodeSubjectPublicKeyInfoFn = Asn1decodeSubjectPublicKeyInfo
 	cryptoHashOidToAlgFn             = cryptoutils.CryptoHashOidToAlg
-	ecdsaVerifyASN1Fn                = ecdsa.VerifyASN1
+	ecdsaVerifyASN1Fn                = (*ecPublicKey).verifyASN1
 	rsaVerifyPKCS1v15Fn              = rsa.VerifyPKCS1v15
 	rsaVerifyPSSFn                   = rsa.VerifyPSS
 	getAlternativeCurvesFn           = getAlternativeCurves
@@ -25,8 +23,48 @@ var (
 	decodeRSAPublicKeyFn             = decodeRSAPublicKey
 )
 
-// VerifySignature verifies a signature using the supplied public key info and signature algorithm.
+// VerifySignature verifies a signature given bare algorithm OIDs. For RSA-PSS it
+// detects the salt length. SignedData.Verify and Certificate.Verify additionally
+// enforce the parameters encoded in the signature AlgorithmIdentifier.
 func VerifySignature(pubKeyInfo []byte, digestAlg asn1.ObjectIdentifier, digest []byte, sigAlg asn1.ObjectIdentifier, sig []byte) error {
+	return signatureVerifier{sigAlg: sigAlg, digestAlg: digestAlg}.verify(pubKeyInfo, digest, sig)
+}
+
+type signatureVerifier struct {
+	sigAlg     asn1.ObjectIdentifier
+	digestAlg  asn1.ObjectIdentifier
+	pssOptions *rsa.PSSOptions
+}
+
+// CMS supplies a separate digest identifier. For certificates the signature
+// algorithm itself identifies the digest used to hash the TBSCertificate.
+func (sig AlgorithmIdentifier) signatureVerifier(config *CMSConfig, cmsDigest *AlgorithmIdentifier) (signatureVerifier, error) {
+	v := signatureVerifier{sigAlg: sig.Algorithm}
+	if sig.Algorithm.Equal(oid.OidRsaSsaPss) {
+		var err error
+		v.digestAlg, v.pssOptions, err = parsePSSParameters(config.Parser, sig.Parameters.FullBytes)
+		if err != nil {
+			return v, err
+		}
+		if cmsDigest != nil && (!cmsDigest.Algorithm.Equal(v.digestAlg) || !nullOrAbsent(cmsDigest.Parameters)) {
+			return v, fmt.Errorf("RSA-PSS hash differs from CMS digest algorithm")
+		}
+		return v, nil
+	}
+	if cmsDigest != nil {
+		v.digestAlg = cmsDigest.Algorithm
+		return v, nil
+	}
+	var ok bool
+	v.digestAlg, ok = config.SigAlgMap[sig.Algorithm.String()]
+	if !ok {
+		return v, fmt.Errorf("(AlgorithmIdentifier.DetermineDigestAlg) unable to resolve digest algorithm from signature algorithm (sig-oid: %s)", sig.Algorithm)
+	}
+	return v, nil
+}
+
+func (v signatureVerifier) verify(pubKeyInfo, digest, sig []byte) error {
+	sigAlg, digestAlg := v.sigAlg, v.digestAlg
 	slog.Debug(
 		"VerifySignature",
 		"pubKeyInfo", utils.BytesToHex(pubKeyInfo),
@@ -44,7 +82,7 @@ func VerifySignature(pubKeyInfo []byte, digestAlg asn1.ObjectIdentifier, digest 
 		return verifyRSAPKCS1Signature(pubKeyInfo, digestAlg, digest, sig)
 
 	case isRSAPSSSignatureAlgorithm(sigAlg):
-		return verifyRSAPSSSignature(pubKeyInfo, digestAlg, digest, sig)
+		return verifyRSAPSSSignature(pubKeyInfo, digestAlg, digest, sig, v.pssOptions)
 
 	default:
 		return fmt.Errorf("[VerifySignature] Unsupported sigAlg: %s", sigAlg.String())
@@ -62,7 +100,7 @@ func verifyECDSASignature(pubKeyInfo, digest, sig []byte) error {
 		return fmt.Errorf("[verifyECDSASignature] parseECDSASignature error: %w", err)
 	}
 
-	check := evaluateECDSASignatureRange(pub.Curve, r, s)
+	check := evaluateECDSASignatureRange(pub.curve, r, s)
 	logECDSARangeCheck(check, r, s)
 
 	validSig := ecdsaVerifyASN1Fn(pub, digest, sig)
@@ -73,12 +111,6 @@ func verifyECDSASignature(pubKeyInfo, digest, sig []byte) error {
 	}
 
 	logBadECDSASignature(pub, digest, sig)
-
-	if check.rOutOfRange || check.sOutOfRange {
-		if tryAlternativeECDSACurves(pub, digest, sig, r, s, check.curveName) {
-			return nil
-		}
-	}
 
 	return fmt.Errorf("[verifyECDSASignature] Invalid ECDSA Signature")
 }
@@ -107,7 +139,7 @@ func verifyRSAPKCS1Signature(pubKeyInfo []byte, digestAlg asn1.ObjectIdentifier,
 	return nil
 }
 
-func verifyRSAPSSSignature(pubKeyInfo []byte, digestAlg asn1.ObjectIdentifier, digest, sig []byte) error {
+func verifyRSAPSSSignature(pubKeyInfo []byte, digestAlg asn1.ObjectIdentifier, digest, sig []byte, opts *rsa.PSSOptions) error {
 	rsaPubKey, err := decodeRSAPublicKeyFn(pubKeyInfo)
 	if err != nil {
 		return fmt.Errorf("[verifyRSAPSSSignature] decodeRSAPublicKey error: %w", err)
@@ -118,30 +150,40 @@ func verifyRSAPSSSignature(pubKeyInfo []byte, digestAlg asn1.ObjectIdentifier, d
 		return fmt.Errorf("[verifyRSAPSSSignature] cryptoHashOidToAlg error: %w", err)
 	}
 
-	if err := rsaVerifyPSSFn(rsaPubKey, hashAlg, digest, sig, nil); err != nil {
+	// RFC 8017 §9.1.2 bounds the salt by the encoded message length.
+	if opts != nil && opts.SaltLength > (rsaPubKey.N.BitLen()+6)/8-hashAlg.Size()-2 {
+		return fmt.Errorf("[verifyRSAPSSSignature] salt length exceeds the RSA key's capacity")
+	}
+	if err := rsaVerifyPSSFn(rsaPubKey, hashAlg, digest, sig, opts); err != nil {
 		return fmt.Errorf("[verifyRSAPSSSignature] rsaVerifyPSS error: %w", err)
 	}
 
 	return nil
 }
 
-func decodeECDSAPublicKey(pubKeyInfo []byte) (*ecdsa.PublicKey, error) {
+// ecPublicKey is an EC public key: a point on one of the supported curves.
+type ecPublicKey struct {
+	curve *cryptoutils.Curve
+	point *cryptoutils.EcPoint
+}
+
+func (pub *ecPublicKey) verifyASN1(digest, sig []byte) bool {
+	return pub.curve.VerifyECDSAASN1(pub.point, digest, sig)
+}
+
+func decodeECDSAPublicKey(pubKeyInfo []byte) (*ecPublicKey, error) {
 	subPubKeyInfo, err := asn1DecodeSubjectPublicKeyInfoFn(pubKeyInfo)
 	if err != nil {
 		return nil, fmt.Errorf("[decodeECDSAPublicKey] asn1DecodeSubjectPublicKeyInfoFn error: %w", err)
 	}
 
-	// NB following code (EcCurveAndPubKey) will also try alternative curves, if specified curve is not valid for the public-key
-	ecCurve, ecPoint, err := subPubKeyInfo.EcCurveAndPubKey(true)
+	// NB following code (EcPubKey) will also try alternative curves, if specified curve is not valid for the public-key
+	ecCurve, ecPoint, err := subPubKeyInfo.EcPubKey(true)
 	if err != nil {
 		return nil, fmt.Errorf("[decodeECDSAPublicKey] EcCurveAndPubKey error: %w", err)
 	}
 
-	return &ecdsa.PublicKey{
-		Curve: *ecCurve,
-		X:     ecPoint.X,
-		Y:     ecPoint.Y,
-	}, nil
+	return &ecPublicKey{curve: ecCurve, point: ecPoint}, nil
 }
 
 func decodeRSAPublicKey(pubKeyInfo []byte) (*rsa.PublicKey, error) {
@@ -169,53 +211,16 @@ type ecdsaRangeCheck struct {
 	sOutOfRange bool
 }
 
-func evaluateECDSASignatureRange(curve elliptic.Curve, r, s *big.Int) ecdsaRangeCheck {
-	curveOrder := curve.Params().N
+func evaluateECDSASignatureRange(curve *cryptoutils.Curve, r, s *big.Int) ecdsaRangeCheck {
+	curveOrder := curve.Order()
 
 	return ecdsaRangeCheck{
-		curveName:   GetCurveName(curve),
+		curveName:   curve.Name(),
 		curveOrder:  curveOrder,
 		orderBits:   curveOrder.BitLen(),
 		rOutOfRange: r.Sign() <= 0 || r.Cmp(curveOrder) >= 0,
 		sOutOfRange: s.Sign() <= 0 || s.Cmp(curveOrder) >= 0,
 	}
-}
-
-func tryAlternativeECDSACurves(pub *ecdsa.PublicKey, digest, sig []byte, r, s *big.Int, specifiedCurveName string) bool {
-	slog.Warn("VerifySignature attempting curve fallback due to out-of-range signature values")
-
-	for _, altCurve := range getAlternativeCurvesFn(pub.Curve) {
-		altCurveName := GetCurveName(altCurve)
-		slog.Info("VerifySignature trying alternative curve", "curve", altCurveName)
-
-		altCheck := evaluateECDSASignatureRange(altCurve, r, s)
-		if altCheck.rOutOfRange || altCheck.sOutOfRange {
-			slog.Info(
-				"VerifySignature signature values still out of range for alternative curve",
-				"curve", altCurveName,
-				"rOutOfRange", altCheck.rOutOfRange,
-				"sOutOfRange", altCheck.sOutOfRange,
-			)
-			continue
-		}
-
-		altPub := &ecdsa.PublicKey{
-			Curve: altCurve,
-			X:     pub.X,
-			Y:     pub.Y,
-		}
-		if ecdsaVerifyASN1Fn(altPub, digest, sig) {
-			slog.Warn(
-				"VerifySignature signature verified with ALTERNATIVE curve (possible passport issuing bug)",
-				"specifiedCurve", specifiedCurveName,
-				"workingCurve", altCurveName,
-			)
-			return true
-		}
-	}
-
-	slog.Warn("VerifySignature curve fallback failed - no alternative curves worked")
-	return false
 }
 
 func logECDSARangeCheck(check ecdsaRangeCheck, r, s *big.Int) {
@@ -240,21 +245,10 @@ func logECDSARangeCheck(check ecdsaRangeCheck, r, s *big.Int) {
 	}
 }
 
-func logBadECDSASignature(pub *ecdsa.PublicKey, digest, sig []byte) {
-	var pubBytesX, pubBytesY []byte
-
-	if pub.X != nil {
-		pubBytesX = pub.X.Bytes()
-	}
-
-	if pub.Y != nil {
-		pubBytesY = pub.Y.Bytes()
-	}
-
+func logBadECDSASignature(pub *ecPublicKey, digest, sig []byte) {
 	slog.Info(
 		"VerifySignature (bad ECDSA signature)",
-		"pub.X", utils.BytesToHex(pubBytesX),
-		"pub.Y", utils.BytesToHex(pubBytesY),
+		"pub", pub.point,
 		"digest", utils.BytesToHex(digest),
 		"signature", utils.BytesToHex(sig),
 	)

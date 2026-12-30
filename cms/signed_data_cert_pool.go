@@ -6,9 +6,12 @@ import (
 	"log/slog"
 	"sync"
 
+	"github.com/gmrtd/gmrtd/oid"
 	"github.com/gmrtd/gmrtd/utils"
 )
 
+// SignedDataCertPool is a GenericCertPool populated from a CSCA master list, as created by
+// CreateCertPoolFromSignedData.
 type SignedDataCertPool struct {
 	GenericCertPool // Embedded struct
 	lock            sync.Mutex
@@ -16,17 +19,20 @@ type SignedDataCertPool struct {
 
 var _ CertPool = (*SignedDataCertPool)(nil)
 
+// CscaMasterList is the ASN.1 CscaMasterList structure carried as the eContent of a CSCA
+// master list's SignedData (ICAO Doc 9303 Part 12): a version and a SET of certificates.
 type CscaMasterList struct {
 	Version int
 	Certs   []CscaMasterListCert `asn1:"set"`
 }
 
+// CscaMasterListCert holds the raw DER encoding of one certificate in a CscaMasterList.
 type CscaMasterListCert struct {
 	Cert asn1.RawContent
 }
 
-// creates a cert-pool from the signed-data, and validates it against the root-cert
-// returns: error
+// CreateCertPoolFromSignedData imports an ICAO CSCA master list after verifying
+// each master-list signer against the supplied root certificate.
 func CreateCertPoolFromSignedData(signedDataBytes, rootCertBytes []byte) (*SignedDataCertPool, error) {
 	var out SignedDataCertPool
 	var err error
@@ -35,6 +41,9 @@ func CreateCertPoolFromSignedData(signedDataBytes, rootCertBytes []byte) (*Signe
 	signedData, err = ParseSignedData(signedDataBytes)
 	if err != nil {
 		return nil, fmt.Errorf("[CreateCertPoolFromSignedData] ParseSignedData error: %w", err)
+	}
+	if !signedData.Content.EContentType.Equal(oid.OidCscaMasterList) {
+		return nil, fmt.Errorf("[CreateCertPoolFromSignedData] expected CSCA master list content type, got %s", signedData.Content.EContentType)
 	}
 
 	rootCertPool := &GenericCertPool{}

@@ -1,12 +1,12 @@
 package reader
 
 import (
-	"bytes"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/gmrtd/gmrtd/document"
+	"github.com/gmrtd/gmrtd/internal/testchip"
 	"github.com/gmrtd/gmrtd/iso7816"
 	"github.com/gmrtd/gmrtd/password"
 	"github.com/gmrtd/gmrtd/utils"
@@ -142,13 +142,9 @@ func TestAccessControlStepsReportPhase(t *testing.T) {
 			state.docEx.Document.Mf.CardAccess = cardAccess
 
 			err = tc.step(reader, state)
-			if tc.name == "performPace" {
-				// Default is fail-closed on PACE error; phase is still reported first.
-				if err == nil {
-					t.Fatalf("expected PACE error (fail-closed default)")
-				}
-			} else if err != nil {
-				t.Fatalf("unexpected error: %s", err)
+			// Both access-control steps fail closed; the phase is still reported first.
+			if err == nil {
+				t.Fatalf("expected %s error (fail closed)", tc.name)
 			}
 
 			exp := []Status{{Phase: tc.exp}}
@@ -220,53 +216,6 @@ func TestReadLDS1DgsSkipImagesReportsNoDataGroup(t *testing.T) {
 	}
 }
 
-// singleFileTransceiver serves one EF from memory: SELECT succeeds for the MF, the
-// MRTD AID and that one file-id, READ BINARY returns slices of its contents, and
-// every other file is reported as not found. Enough for a read to run all of its
-// steps without a card.
-type singleFileTransceiver struct {
-	fileId   uint16
-	fileData []byte
-	selected bool
-}
-
-var _ iso7816.Transceiver = (*singleFileTransceiver)(nil)
-
-func (transceiver *singleFileTransceiver) Transceive(_ int, ins int, p1 int, p2 int, data []byte, le int, _ []byte) []byte {
-	const rApduSuccess = "9000"
-	const rApduFileNotFound = "6A82"
-	const rApduNotSupported = "6D00"
-
-	switch {
-	case ins == int(iso7816.INS_SELECT) && p1 == 0x02: // select EF
-		transceiver.selected = bytes.Equal(data, utils.UInt16ToBytes(transceiver.fileId))
-		if !transceiver.selected {
-			return utils.HexToBytes(rApduFileNotFound)
-		}
-		return utils.HexToBytes(rApduSuccess)
-
-	case ins == int(iso7816.INS_SELECT): // select MF / AID
-		return utils.HexToBytes(rApduSuccess)
-
-	case ins == int(iso7816.INS_READ_BINARY):
-		if !transceiver.selected {
-			return utils.HexToBytes(rApduFileNotFound)
-		}
-
-		offset := (p1 * 256) + p2
-		if offset > len(transceiver.fileData) {
-			return utils.HexToBytes(rApduFileNotFound)
-		}
-
-		end := min(offset+le, len(transceiver.fileData))
-
-		return append(transceiver.fileData[offset:end:end], utils.HexToBytes(rApduSuccess)...)
-	}
-
-	// anything else (e.g. the BAC/PACE commands) is reported as unsupported
-	return utils.HexToBytes(rApduNotSupported)
-}
-
 // verifies the phases a complete read reports, in order, including the data-group
 // numbers and the final completion phase
 func TestReadDocumentReportsPhases(t *testing.T) {
@@ -277,18 +226,28 @@ func TestReadDocumentReportsPhases(t *testing.T) {
 		t.Fatalf("unexpected error: %s", err)
 	}
 
-	var status MockStatus
-	transceiver := &singleFileTransceiver{fileId: MRTDFileIdEFSOD, fileData: sampleDoc.Mf.Lds1.Sod.RawData}
-	var nfc *iso7816.NfcSession = iso7816.NewNfcSession(transceiver)
-	var reader *Reader = NewReader(&status, nfc, EmptyCscaTrustStore(t))
-
 	pass, err := password.NewPasswordMrzi("123456", "100101", "301225")
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
 
-	if _, _, err = reader.ReadDocument(pass, nil, nil); err != nil {
+	// the chip completes BAC, then serves EF.SOD under secure messaging
+	var status MockStatus
+	chip := testchip.NewBAC(t, pass, &testchip.Files{ByID: map[uint16][]byte{MRTDFileIdEFSOD: sampleDoc.Mf.Lds1.Sod.RawData}})
+	var nfc *iso7816.NfcSession = iso7816.NewNfcSession(chip)
+	var reader *Reader = NewReader(&status, nfc, EmptyCscaTrustStore(t))
+
+	docEx, _, err := reader.ReadDocument(pass, nil, nil)
+	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
+	}
+
+	if docEx.Session.BacResult == nil || !docEx.Session.BacResult.Success {
+		t.Fatalf("BAC success expected")
+	}
+
+	if docEx.Document.Mf.Lds1.Sod == nil {
+		t.Fatalf("EF.SOD expected to be read under secure messaging")
 	}
 
 	exp := []Status{
@@ -309,6 +268,39 @@ func TestReadDocumentReportsPhases(t *testing.T) {
 		{Phase: STATUS_PHASE_VERIFYING_DOCUMENT},
 		{Phase: STATUS_PHASE_PASSIVE_AUTHENTICATION},
 		{Phase: STATUS_PHASE_FINISHED},
+	}
+
+	if act := status.Recorded(); !reflect.DeepEqual(act, exp) {
+		t.Errorf("recorded statuses differ to expected (act:%v) (exp:%v)", act, exp)
+	}
+}
+
+// a read whose BAC fails reports the phases up to BAC and nothing after it
+func TestReadDocumentReportsPhasesUntilBacFailure(t *testing.T) {
+	sampleDoc, err := document.SampleDocument()
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	// the chip answers neither PACE nor BAC
+	var status MockStatus
+	transceiver := &testchip.Files{ByID: map[uint16][]byte{MRTDFileIdEFSOD: sampleDoc.Mf.Lds1.Sod.RawData}}
+	var reader *Reader = NewReader(&status, iso7816.NewNfcSession(transceiver), EmptyCscaTrustStore(t))
+
+	pass, err := password.NewPasswordMrzi("123456", "100101", "301225")
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+
+	if _, _, err = reader.ReadDocument(pass, nil, nil); err == nil {
+		t.Fatalf("expected the read to stop at BAC")
+	}
+
+	exp := []Status{
+		{Phase: STATUS_PHASE_CONNECTING},
+		{Phase: STATUS_PHASE_READING_CARD_ACCESS},
+		{Phase: STATUS_PHASE_ACCESS_CONTROL_PACE},
+		{Phase: STATUS_PHASE_ACCESS_CONTROL_BAC},
 	}
 
 	if act := status.Recorded(); !reflect.DeepEqual(act, exp) {

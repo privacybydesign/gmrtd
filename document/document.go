@@ -9,6 +9,8 @@ import (
 	"github.com/gmrtd/gmrtd/utils"
 )
 
+// MasterFile holds the files read from the chip's master file and its LDS1 (eMRTD)
+// application. A nil field means the file was not read or is absent.
 type MasterFile struct {
 	CardAccess   *CardAccess   `json:"cardAccess,omitempty"`
 	CardSecurity *CardSecurity `json:"cardSecurity,omitempty"` // NB only read for PACE-CAM - read during PACE flow
@@ -16,6 +18,8 @@ type MasterFile struct {
 	Lds1         LDS1          `json:"lds1"`
 }
 
+// LDS1 holds the files of the LDS1 (eMRTD) application: EF.COM, EF.SOD and the supported
+// data groups. A nil field means the file was not read or is absent.
 type LDS1 struct {
 	Com  *COM  `json:"com,omitempty"`  // largely deprecated by SOD, but used to determine Lds/Unicode Version if older SOD formatis present
 	Sod  *SOD  `json:"sod,omitempty"`  // Document Security Object EF.SOD (MANDATORY)
@@ -30,6 +34,7 @@ type LDS1 struct {
 	Dg16 *DG16 `json:"dg16,omitempty"` // DATA GROUP 16 — Person(s) to Notify (OPTIONAL)
 }
 
+// Document is the parsed content of an MRTD, organised by the chip's file structure.
 type Document struct {
 	Mf MasterFile `json:"mf"`
 }
@@ -74,6 +79,9 @@ func (doc Document) UnicodeVersion() string {
 	return unicodeVer
 }
 
+// NewDG parses data as data group dg and stores the result in the document, replacing any
+// previous value. Data groups 1, 2, 7 and 11-16 are supported; any other number returns
+// an error. If data is empty or fails to parse, the data group is set to nil.
 func (doc *Document) NewDG(dg int, data []byte) (err error) {
 	switch dg {
 	case 1:
@@ -103,6 +111,9 @@ func (doc *Document) NewDG(dg int, data []byte) (err error) {
 
 var dgHashableIds []int = []int{1, 2, 7, 11, 12, 13, 14, 15, 16}
 
+// DgHashes returns the hash of each present data group, keyed by data group number,
+// computed with the hash algorithm in EF.SOD. Absent data groups are omitted. It returns
+// an error if a data group is present but EF.SOD is not, or if hashing fails.
 func (doc *Document) DgHashes() (map[int][]byte, error) {
 	dgHashes := make(map[int][]byte)
 
@@ -221,6 +232,44 @@ func (doc *Document) DgHash(dgNumber int) ([]byte, error) {
 
 }
 
+func (doc *Document) verifyCardAccess() error {
+	if doc.Mf.CardAccess == nil {
+		return nil
+	}
+
+	var source string
+	var infos *SecurityInfos
+	switch {
+	case doc.Mf.Lds1.Dg14 != nil:
+		source, infos = "DG14", doc.Mf.Lds1.Dg14.SecInfos
+	case doc.Mf.CardSecurity != nil:
+		source, infos = "EF.CardSecurity", doc.Mf.CardSecurity.SecurityInfos
+	default:
+		return nil
+	}
+	if infos == nil || doc.Mf.CardAccess.SecurityInfos == nil {
+		return fmt.Errorf("[doc.Verify] missing SecurityInfos comparing EF.CardAccess with %s", source)
+	}
+	if err := infos.Contains(doc.Mf.CardAccess.SecurityInfos); err != nil {
+		return fmt.Errorf("[doc.Verify] CardAccess SecInfos are not present within %s: %w", source, err)
+	}
+	return nil
+}
+
+// dgRequiredIfListed are the data groups that must be present when EF.SOD lists them: those
+// gmrtd reads, other than DG1 (always required) and the images DG2 and DG7, which a reader may
+// skip (see reader.Reader.SkipImages).
+var dgRequiredIfListed = []int{11, 12, 13, 14, 15, 16}
+
+func (doc *Document) verifyListedDataGroups() error {
+	for _, dg := range dgRequiredIfListed {
+		if doc.Mf.Lds1.Sod.HasDgHash(dg) && len(dgRawDataAccessors[dg](&doc.Mf.Lds1)) == 0 {
+			return fmt.Errorf("(doc.Verify) DG%d file missing but referenced by SOD", dg)
+		}
+	}
+	return nil
+}
+
 // Verify checks that the document's files are structurally complete and
 // internally consistent. It does NOT perform Passive-Authentication - it
 // doesn't validate the SOD signature/cert chain, nor compute or compare any
@@ -231,12 +280,12 @@ func (doc *Document) DgHash(dgNumber int) ([]byte, error) {
 //     NOT required: EF.COM is largely superseded by SOD and may be absent
 //     from imported/LDS2-only documents, and callers may choose to skip
 //     reading DG2 (the face image).
-//   - DG14 is present if EF.SOD's hash list references DG14 (i.e. the file
-//     wasn't stripped after the SOD was signed).
-//   - DG15 is present if EF.SOD's hash list references DG15 (same, for
-//     Active Authentication).
-//   - if both EF.CardAccess and DG14 are present, DG14's SecurityInfos are
-//     a superset of EF.CardAccess's SecurityInfos.
+//   - every data group that EF.SOD lists is present, apart from the images (DG2,
+//     DG7), which callers may choose not to read, and the data groups gmrtd does
+//     not read (e.g. DG3). Passive Authentication only checks the data groups that
+//     are present, so this is what catches one withheld by the chip or removed later.
+//   - DG14 contains the SecurityInfos advertised in EF.CardAccess when both files
+//     are present. If DG14 is absent, EF.CardSecurity supplies the comparison when available.
 //
 // Callers should treat a non-nil error as informational rather than
 // necessarily fatal: both Reader.ReadDocument and Verifier.Verify record the
@@ -252,31 +301,16 @@ func (doc *Document) Verify() error {
 		return fmt.Errorf("(doc.Verify) One or more mandatory files are missing (SOD,DG1)")
 	}
 
-	// error if DG14 is not present, but is referenced by SOD
-	if (doc.Mf.Lds1.Dg14 == nil) && doc.Mf.Lds1.Sod.HasDgHash(14) {
-		return fmt.Errorf("(doc.Verify) DG14 file missing but referenced by SOD")
+	if err := doc.verifyListedDataGroups(); err != nil {
+		return err
 	}
 
-	// error if CardAccess SecInfos are not present within DG14
-	if (doc.Mf.CardAccess != nil) && (doc.Mf.Lds1.Dg14 != nil) {
-		slog.Debug("Document.Verify: Verifying that CardAccess content is present within DG14")
-		if err := doc.Mf.Lds1.Dg14.SecInfos.Contains(doc.Mf.CardAccess.SecurityInfos); err != nil {
-			return fmt.Errorf("[doc.Verify] CardAccess SecInfos are not present within DG14: %w", err)
-		}
+	if err := doc.verifyCardAccess(); err != nil {
+		return err
 	}
 
 	if (doc.Mf.Dir != nil) && (doc.Mf.Lds1.Dg14 != nil) {
 		// TODO - verify that EF.DIR is present in DG14 (has this always been a requirement?)
-
-		// TODO - looks like this could be a misunderstanding.. and maybe we should be checking CardSecurity also
-		//
-		// 9303p11 s4.2.3
-		// The inspection system MUST verify the authenticity of the contents of EF.Car
-	}
-
-	// error if DG15 is not present, but is referenced by SOD
-	if (doc.Mf.Lds1.Dg15 == nil) && doc.Mf.Lds1.Sod.HasDgHash(15) {
-		return fmt.Errorf("(doc.Verify) DG15 file missing but referenced by SOD")
 	}
 
 	// TODO - any other validation required?

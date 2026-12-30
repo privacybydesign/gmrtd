@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"math/big"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gmrtd/gmrtd/oid"
@@ -140,6 +142,40 @@ func TestDecodeSecurityInfos(t *testing.T) {
 	}
 }
 
+func TestDecodePaceDomainParameterInfo(t *testing.T) {
+	// id-PACE-ECDH-GM, with an id-ecPublicKey AlgorithmIdentifier naming prime256v1.
+	for _, tc := range []struct {
+		name, der string
+		wantID    *big.Int
+		wantErr   bool
+	}{
+		{"without parameter ID", "31223020060904007F000702020402301306072A8648CE3D020106082A8648CE3D030107", nil, false},
+		{"with parameter ID", "31253023060904007F000702020402301306072A8648CE3D020106082A8648CE3D03010702010C", big.NewInt(12), false},
+		{"missing algorithm identifier", "310D300B060904007F000702020402", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			infos, err := DecodeSecurityInfos(utils.HexToBytes(tc.der))
+			if tc.wantErr {
+				if infos != nil || err == nil || !strings.Contains(err.Error(), "handlePaceDomainParameterInfo") {
+					t.Fatalf("expected a domain-parameter parse error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(infos.PaceDomainParamInfos) != 1 || infos.TotalCnt() != 1 {
+				t.Fatal("expected exactly one PACE domain-parameter record")
+			}
+			got := infos.PaceDomainParamInfos[0]
+			if !got.Protocol.Equal(oid.OidPaceEcdhGm) || !got.DomainParameter.Algorithm.Equal(oid.OidEcPublicKey) ||
+				!bytes.Equal(got.DomainParameter.Parameters.FullBytes, utils.HexToBytes("06082A8648CE3D030107")) || !reflect.DeepEqual(got.ParameterId, tc.wantID) {
+				t.Errorf("incorrectly decoded domain parameters: %+v", got)
+			}
+		})
+	}
+}
+
 func TestDecodeSecurityInfosChipAuthPubKeyInfo(t *testing.T) {
 	cardAccessFile := utils.HexToBytes("31643062060904007F0007020201023052300C060704007F0007010202010D034200041872709494399E7470A6431BE25E83EEE24FEA568C2ED28DB48E05DB3A610DC884D256A40E35EFCB59BF6753D3A489D28C7A4D973C2DA138A6E7A4A08F68E16F02010D")
 
@@ -157,7 +193,7 @@ func TestDecodeSecurityInfosChipAuthPubKeyInfo(t *testing.T) {
 			t.Errorf("Wrong protocol")
 		} else if capki.ChipAuthenticationPublicKey.Algorithm.Algorithm.String() != "0.4.0.127.0.7.1.2" {
 			t.Errorf("Wrong pub-key algorithm")
-		} else if utils.BytesToInt(capki.ChipAuthenticationPublicKey.Algorithm.Parameters.Bytes) != 13 {
+		} else if !bytes.Equal(capki.ChipAuthenticationPublicKey.Algorithm.Parameters.Bytes, []byte{13}) {
 			t.Errorf("Wrong pub-key parameters")
 		} else if !bytes.Equal(capki.ChipAuthenticationPublicKey.SubjectPublicKey.Bytes, utils.HexToBytes("041872709494399E7470A6431BE25E83EEE24FEA568C2ED28DB48E05DB3A610DC884D256A40E35EFCB59BF6753D3A489D28C7A4D973C2DA138A6E7A4A08F68E16F")) {
 			t.Errorf("Wrong pub-key key")
@@ -267,6 +303,36 @@ func TestSecurityInfosContainsError(t *testing.T) {
 	}
 }
 
+// EF.CardAccess and DG14 come from the chip, so comparing them must stay linear in the number
+// of entries: a quadratic comparison let a chip with thousands of entries stall the read.
+func TestSecurityInfosContainsManyEntries(t *testing.T) {
+	type entry struct{ Protocol asn1.ObjectIdentifier }
+
+	encode := func(entries []entry) *SecurityInfos {
+		raw, err := asn1.MarshalWithParams(entries, "set")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &SecurityInfos{RawData: raw}
+	}
+
+	entries := make([]entry, 5000)
+	for i := range entries {
+		entries[i].Protocol = asn1.ObjectIdentifier{1, 2, i + 1}
+	}
+	subset := slices.Clone(entries)
+	slices.Reverse(subset)
+
+	if err := encode(entries).Contains(encode(subset)); err != nil {
+		t.Fatalf("the same entries in reverse order should be contained: %v", err)
+	}
+
+	subset[0].Protocol = asn1.ObjectIdentifier{1, 3, 1}
+	if encode(entries).Contains(encode(subset)) == nil {
+		t.Fatal("an entry missing from the main set should be an error")
+	}
+}
+
 func TestContainsBadAsnErr(t *testing.T) {
 	// adapted from valid test data, to be invalid ASN1 (made length +1 byte higher than it should be)
 	//
@@ -292,5 +358,31 @@ func TestContainsBadAsnErr(t *testing.T) {
 
 	if secInfo1orig.Contains(&secInfo2bad) == nil {
 		t.Fatalf("error expected")
+	}
+}
+
+// Doc 9303 defines id-EFDIR under 2.23.136.1.1; the legacy 1.3.27 arc must keep working too.
+func TestDecodeSecurityInfosEFDirInfoBothArcs(t *testing.T) {
+	const efDir = "042C61094F07A000000247100161094F07A000000247200161094F07A000000247200261094F07A0000002472003"
+	for _, tc := range []struct {
+		name, hex string
+		protocol  asn1.ObjectIdentifier
+	}{
+		{"legacy 1.3.27 arc", "3137303506052B1B01010D" + efDir, oid.OidEfDir},
+		{"Doc 9303 arc", "31383036060667810801010D" + efDir, oid.OidEfDirIcao},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			infos, err := DecodeSecurityInfos(utils.HexToBytes(tc.hex))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(infos.EfDirInfos) != 1 || len(infos.UnhandledInfos) != 0 {
+				t.Fatalf("got %d EFDIRInfos and %d unhandled infos, want one EFDIRInfo", len(infos.EfDirInfos), len(infos.UnhandledInfos))
+			}
+			got := infos.EfDirInfos[0]
+			if !got.Protocol.Equal(tc.protocol) || !bytes.Equal(got.EFDir, utils.HexToBytes(efDir)[2:]) {
+				t.Fatalf("got protocol %v and EF.DIR %x", got.Protocol, got.EFDir)
+			}
+		})
 	}
 }

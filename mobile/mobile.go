@@ -1,3 +1,6 @@
+// Package mobile is gmrtd's API for iOS and Android apps, bound with gomobile: reading a
+// document through a Transceiver the app provides, verifying a serialised document
+// offline, and getting the results as JSON or CBOR.
 package mobile
 
 import (
@@ -24,6 +27,10 @@ var (
 	cscaInitErr  error
 )
 
+// PreloadCscaCertPool loads the bundled CSCA master list, which is otherwise loaded on the
+// first read or verification. Call it early, e.g. at app launch and off the main thread,
+// to avoid that delay. It returns the load error, if any; later calls return the same
+// result.
 func PreloadCscaCertPool() error {
 	cscaOnce.Do(func() {
 		cscaCertPool, cscaInitErr = cms.DefaultMasterList()
@@ -41,7 +48,7 @@ func getCscaCertPool() (cms.CertPool, error) {
 // bind doesn't like referencing iso7816.Transceiver
 // so we redefine the interface here
 type Transceiver interface {
-	Transceive(cla int, ins int, p1 int, p2 int, data []byte, le int, encodedData []byte) []byte
+	Transceive(cla, ins, p1, p2 int, data []byte, le int, encodedData []byte) []byte
 }
 
 // NB notes for maintainers of this package, deliberately kept out of the doc
@@ -57,7 +64,8 @@ type Transceiver interface {
 // ReaderStatus receives progress updates while a document is being read.
 // The phase is one of the STATUS_PHASE_* constants below and dataGroup is the
 // LDS1 data-group number (1..16), which is only set for
-// STATUS_PHASE_READING_DATA_GROUP and 0 for every other phase.
+// STATUS_PHASE_READING_DATA_GROUP and 0 for every other phase. A callback may
+// call LastReadError and RejectedDocument to inspect the last completed read.
 type ReaderStatus interface {
 	Status(phase, dataGroup int)
 }
@@ -102,14 +110,18 @@ func (adapter *readerStatusAdapter) Status(status reader.Status) {
 	adapter.status.Status(int(status.Phase), status.DataGroup)
 }
 
+// MrtdPassword is the credential used for access control: a full MRZ, the MRZ fields BAC
+// and PACE use (MRZi), or a CAN.
 type MrtdPassword struct {
 	password *password.Password
 }
 
+// Version returns the gmrtd library version.
 func Version() string {
 	return version.Version
 }
 
+// NewPasswordMrz returns a password from a full MRZ, or an error if it can't be parsed.
 func NewPasswordMrz(mrz string) (*MrtdPassword, error) {
 	var err error
 	var pass *password.Password
@@ -122,6 +134,8 @@ func NewPasswordMrz(mrz string) (*MrtdPassword, error) {
 	return &MrtdPassword{password: pass}, nil
 }
 
+// NewPasswordMrzi returns a password from the MRZ fields access control uses: the document
+// number, the date of birth and the date of expiry (YYMMDD).
 func NewPasswordMrzi(documentNo, dateOfBirth, dateOfExpiry string) (*MrtdPassword, error) {
 	var err error
 	var pass *password.Password
@@ -134,20 +148,17 @@ func NewPasswordMrzi(documentNo, dateOfBirth, dateOfExpiry string) (*MrtdPasswor
 	return &MrtdPassword{password: pass}, nil
 }
 
+// NewPasswordCan returns a password from the Card Access Number printed on the document.
+// A CAN can only be used with PACE. The error is always nil.
 func NewPasswordCan(can string) (*MrtdPassword, error) {
 	return &MrtdPassword{password: password.NewPasswordCan(can)}, nil
 }
 
-// Reader is not safe for concurrent use: it is a single-use, single-goroutine
-// object for driving one document read. mu guards the mutable configuration
-// fields (set via SetApduMaxLe/SkipPace/SkipImages/AllowBacFallbackOnPaceError/
-// RequireAuthenticDocument/WithAAChallenge), the result read by RejectedDocument,
-// and serialises ReadDocument, so a
-// Reader that a host app accidentally shares and calls from multiple threads
-// (e.g. gomobile bindings invoked from several Swift/Kotlin dispatch queues)
-// fails safe - calls queue up - rather than racing on these fields
-// and corrupting the Go heap. Callers should still construct a new Reader per
-// read rather than relying on this lock.
+// Reader drives one document read. Create a Reader per read and configure it
+// before calling ReadDocument. Reads and configuration changes are serialized,
+// so a Reader that a host app accidentally shares across threads (e.g. gomobile
+// bindings called from several Swift or Kotlin dispatch queues) fails safe, with
+// calls queueing up, rather than racing on its fields and corrupting the Go heap.
 type Reader struct {
 	mu sync.Mutex
 
@@ -158,16 +169,47 @@ type Reader struct {
 	skipImages                  bool
 	allowBacFallbackOnPaceError bool
 	requireAuthenticDocument    bool
+	allowCompromisedKeys        bool
 	aaChallenge                 []byte
 
+	// Keep completed results accessible while ReadDocument holds mu during callbacks.
+	resultMu         sync.Mutex
 	rejectedDocument *Document
+	lastReadError    int
 }
 
+// Kinds of ReadDocument failure, as returned by Reader.LastReadError. gomobile
+// bindings only carry an error's message, so this is how a host app can tell the
+// cases apart (e.g. to ask for the MRZ again, or to suggest scanning the MRZ
+// instead of entering the CAN) without matching on error text. The numbers are
+// part of this package's contract with a host application.
+const (
+	// READ_ERROR_NONE: the last read succeeded, or no read has been made.
+	READ_ERROR_NONE int = 0
+	// READ_ERROR_OTHER: a failure not covered below (e.g. a lost connection or
+	// an unreadable file).
+	READ_ERROR_OTHER int = 1
+	// READ_ERROR_ACCESS_CONTROL_FAILED: PACE or BAC was attempted and failed,
+	// most often because the MRZ or CAN does not match the document.
+	READ_ERROR_ACCESS_CONTROL_FAILED int = 2
+	// READ_ERROR_NO_SECURE_MESSAGING: access control could not run with this
+	// password, e.g. a CAN with PACE skipped or unavailable (BAC requires the
+	// MRZ). The read stopped before any data was read.
+	READ_ERROR_NO_SECURE_MESSAGING int = 3
+	// READ_ERROR_DOCUMENT_NOT_AUTHENTIC: RequireAuthenticDocument rejected the
+	// document; see RejectedDocument.
+	READ_ERROR_DOCUMENT_NOT_AUTHENTIC int = 4
+)
+
+// Document is the result of Reader.ReadDocument or Verifier.Verify: the document and its
+// session (access control and authentication results), plus, for a read, the APDU log.
 type Document struct {
 	documentEx *document.DocumentEx
 	apduLog    *iso7816.ApduLog
 }
 
+// NewReader returns a Reader that exchanges APDUs through transceiver and reports progress
+// to status, which may be nil.
 func NewReader(status ReaderStatus, transceiver Transceiver) *Reader {
 	var out Reader
 	out.status = status
@@ -186,7 +228,9 @@ func (r *Reader) SetApduMaxLe(maxRead int) error {
 	return nil
 }
 
-// SkipPace configures the reader to skip PACE during document reading
+// SkipPace configures the reader to use BAC even when the chip supports PACE, so it
+// needs an MRZ password. PACE-CAM is skipped too, so RequireAuthenticDocument then
+// only counts AA and CA; see reader.Reader.SkipPace.
 func (r *Reader) SkipPace() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -201,7 +245,9 @@ func (r *Reader) SkipImages() {
 }
 
 // AllowBacFallbackOnPaceError configures the reader to continue to BAC when
-// PACE is attempted and fails. The default is fail-closed.
+// PACE is attempted and fails. The default is fail-closed. BAC itself always
+// fails closed: if it fails, or cannot run because the password is a CAN,
+// ReadDocument returns an error.
 func (r *Reader) AllowBacFallbackOnPaceError() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -210,11 +256,11 @@ func (r *Reader) AllowBacFallbackOnPaceError() {
 
 // RequireAuthenticDocument configures ReadDocument to return an error when the
 // data is not trusted (Passive Authentication or Document.Verify failed), or when
-// chip authentication (AA, CA or PACE-CAM) was attempted but none verifiably
-// succeeded. One method failing is tolerated when another succeeds, and a
-// document offering no chip authentication passes when its data is trusted. A
-// method gmrtd cannot perform counts as failed. The default is off; see
-// reader.Reader.RequireAuthenticDocument.
+// chip authentication (AA, CA or PACE-CAM) was attempted, or DG14 lists PACE-CAM
+// and PACE was not skipped, but none verifiably succeeded. One method failing is
+// tolerated when another succeeds, and a document offering no chip authentication
+// passes when its data is trusted. A method gmrtd cannot perform counts as failed.
+// The default is off; see reader.Reader.RequireAuthenticDocument.
 //
 // The Document is still returned with the error, but gomobile bindings drop a
 // result returned alongside an error, so iOS/Android callers should use
@@ -225,7 +271,18 @@ func (r *Reader) RequireAuthenticDocument() {
 	r.requireAuthenticDocument = true
 }
 
-// RejectedDocument returns the Document from the most recent ReadDocument when
+// AllowCompromisedKeys configures the reader to accept documents signed with a key
+// that is known to be compromised. Anyone may have forged such a document, so by
+// default Passive Authentication fails. Either way, SummaryJson reports the match
+// under passiveAuth.compromisedKeyCheck, where status is COMPROMISED, so a host app
+// can offer another form of verification: the holder may have a genuine document.
+func (r *Reader) AllowCompromisedKeys() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.allowCompromisedKeys = true
+}
+
+// RejectedDocument returns the Document from the most recent completed ReadDocument when
 // RequireAuthenticDocument rejected it, so a host app can show why (e.g. the
 // trust chain in SummaryJson). It is nil after any other outcome, including a
 // read that failed part way through: such a Document is incomplete, so isn't
@@ -234,9 +291,17 @@ func (r *Reader) RequireAuthenticDocument() {
 // The Document is NOT verifiably authentic: present it only as a rejected
 // document, never as an accepted one.
 func (r *Reader) RejectedDocument() *Document {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.resultMu.Lock()
+	defer r.resultMu.Unlock()
 	return r.rejectedDocument
+}
+
+// LastReadError returns the kind of failure of the most recent completed ReadDocument, as
+// one of the READ_ERROR_* constants (READ_ERROR_NONE after a successful read).
+func (r *Reader) LastReadError() int {
+	r.resultMu.Lock()
+	defer r.resultMu.Unlock()
+	return r.lastReadError
 }
 
 // WithAAChallenge sets a caller-supplied 8-byte RND.IFD challenge for Active
@@ -266,12 +331,24 @@ func (r *Reader) WithAAChallenge(challenge []byte) (*Reader, error) {
 	return r, nil
 }
 
-func (r *Reader) ReadDocument(password *MrtdPassword, atr []byte, ats []byte) (doc *Document, err error) {
+// ReadDocument reads and verifies the document, using password for access control. atr and
+// ats are the card's answer to reset and answer to select, if the platform provides them,
+// and may be empty. After a failure, LastReadError classifies the cause and, when
+// RequireAuthenticDocument rejected the document, RejectedDocument returns it.
+func (r *Reader) ReadDocument(password *MrtdPassword, atr, ats []byte) (doc *Document, err error) {
 	// Locked for the whole call: see the Reader docstring above.
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.rejectedDocument = nil
+	// Publish both fields after recovery, before another read can start.
+	defer func() {
+		kind := readErrorKind(doc, err)
+		rejected := rejectedDocument(doc, err)
+		r.resultMu.Lock()
+		r.lastReadError = kind
+		r.rejectedDocument = rejected
+		r.resultMu.Unlock()
+	}()
 
 	// Recover at the public API boundary so an unexpected panic does not
 	// propagate through callers such as gomobile. Do not log here; leave
@@ -312,12 +389,7 @@ func (r *Reader) ReadDocument(password *MrtdPassword, atr []byte, ats []byte) (d
 		atr,
 		ats,
 	)
-	if err != nil {
-		r.rejectedDocument = rejectedDocument(doc, err)
-		return doc, err
-	}
-
-	return doc, nil
+	return doc, err
 }
 
 func rejectedDocument(doc *Document, err error) *Document {
@@ -325,6 +397,32 @@ func rejectedDocument(doc *Document, err error) *Document {
 		return doc
 	}
 	return nil
+}
+
+// readErrorKind classifies a ReadDocument error. ErrNoSecureMessaging is checked
+// before the access-control errors because it can wrap a PACE error that only
+// explains why PACE was not usable.
+func readErrorKind(doc *Document, err error) int {
+	switch {
+	case err == nil:
+		return READ_ERROR_NONE
+	case errors.Is(err, reader.ErrDocumentNotAuthentic):
+		return READ_ERROR_DOCUMENT_NOT_AUTHENTIC
+	case errors.Is(err, reader.ErrNoSecureMessaging):
+		return READ_ERROR_NO_SECURE_MESSAGING
+	case accessControlFailed(doc, err):
+		return READ_ERROR_ACCESS_CONTROL_FAILED
+	}
+	return READ_ERROR_OTHER
+}
+
+func accessControlFailed(doc *Document, err error) bool {
+	if doc == nil || doc.documentEx == nil {
+		return false
+	}
+	session := &doc.documentEx.Session
+	return (session.PaceErr != nil && errors.Is(err, session.PaceErr)) ||
+		(session.BacErr != nil && errors.Is(err, session.BacErr))
 }
 
 // newGmrtdReader builds the underlying reader with this Reader's options applied.
@@ -349,6 +447,10 @@ func (r *Reader) newGmrtdReader(nfc *iso7816.NfcSession, certPool cms.CertPool) 
 
 	if r.requireAuthenticDocument {
 		gmrtdReader.RequireAuthenticDocument()
+	}
+
+	if r.allowCompromisedKeys {
+		gmrtdReader.AllowCompromisedKeys()
 	}
 
 	if r.aaChallenge == nil {
@@ -392,21 +494,23 @@ func OidDesc(oidStr string) string {
 type Verifier struct {
 	mu sync.Mutex
 
-	aaChallenge   []byte
-	trustedSource bool
+	aaChallenge          []byte
+	trustedSource        bool
+	allowCompromisedKeys bool
 }
 
+// NewVerifier returns a Verifier that verifies against the bundled CSCA master list.
 func NewVerifier() *Verifier {
 	return &Verifier{}
 }
 
 // WithAAChallenge sets a caller-supplied 8-byte challenge to bind against the
-// AA evidence nonce during verification. Security-conscious callers should
-// always supply their own challenge — this is what closes the relay-attack
-// window. When set and AA evidence is present, Verify returns a hard error if
-// the evidence nonce does not match the supplied challenge, or if the AA
-// signature itself fails to verify. See Reader.WithAAChallenge for the
-// corresponding read-side method.
+// AA evidence nonce during verification. Issue a random challenge for each read
+// and accept it only once: AA evidence for a known or reused challenge can be
+// replayed from an earlier read. When set and AA evidence is present, Verify
+// returns a hard error if the evidence nonce does not match the supplied
+// challenge, or if the AA signature itself fails to verify. See
+// Reader.WithAAChallenge for the corresponding read-side method.
 //
 // Unless WithTrustedSource is set, AA bound to this challenge is the only
 // replayed evidence counted towards chipAuthenticity: CA/PACE-CAM evidence
@@ -421,6 +525,11 @@ func (v *Verifier) WithAAChallenge(challenge []byte) (*Verifier, error) {
 	return v, nil
 }
 
+// Verify verifies a document serialised with Document.DocumentExCbor: it replays the
+// captured chip authentication evidence and performs Passive Authentication. See
+// WithAAChallenge and WithTrustedSource for which evidence counts towards chip
+// authenticity. A panic while verifying data is returned as an error, with no
+// document (see verifier.Verifier.Verify).
 func (v *Verifier) Verify(data []byte) (doc *Document, err error) {
 	// Locked for the whole call: see the Verifier docstring above.
 	v.mu.Lock()
@@ -431,16 +540,9 @@ func (v *Verifier) Verify(data []byte) (doc *Document, err error) {
 		return nil, fmt.Errorf("[Verify] getCscaCertPool error: %w", err)
 	}
 
-	gmrtdVerifier := verifier.NewVerifier(certPool)
-
-	if v.trustedSource {
-		gmrtdVerifier = gmrtdVerifier.WithTrustedSource()
-	}
-
-	if v.aaChallenge != nil {
-		if gmrtdVerifier, err = gmrtdVerifier.WithAAChallenge(v.aaChallenge); err != nil {
-			return nil, fmt.Errorf("[Verify] WithAAChallenge error: %w", err)
-		}
+	gmrtdVerifier, err := v.newGmrtdVerifier(certPool)
+	if err != nil {
+		return nil, fmt.Errorf("[Verify] %w", err)
 	}
 
 	docEx, err := gmrtdVerifier.Verify(data)
@@ -451,14 +553,45 @@ func (v *Verifier) Verify(data []byte) (doc *Document, err error) {
 	return &Document{documentEx: docEx}, nil
 }
 
+// newGmrtdVerifier builds the underlying verifier with this Verifier's options applied.
+func (v *Verifier) newGmrtdVerifier(certPool cms.CertPool) (*verifier.Verifier, error) {
+	gmrtdVerifier := verifier.NewVerifier(certPool)
+
+	if v.trustedSource {
+		gmrtdVerifier.WithTrustedSource()
+	}
+
+	if v.allowCompromisedKeys {
+		gmrtdVerifier.WithCompromisedKeysAllowed()
+	}
+
+	if v.aaChallenge != nil {
+		if _, err := gmrtdVerifier.WithAAChallenge(v.aaChallenge); err != nil {
+			return nil, fmt.Errorf("WithAAChallenge error: %w", err)
+		}
+	}
+	return gmrtdVerifier, nil
+}
+
 // WithTrustedSource declares that the evidence was captured by a trusted reader
 // (e.g. the caller's own kiosk, or an app whose integrity it has attested), so
 // replayed CA, PACE-CAM and AA evidence counts towards chipAuthenticity even
-// without an AA challenge. See verifier.Verifier.WithTrustedSource.
+// without an AA challenge. The evidence can't show where it came from or that it
+// wasn't changed on the way, so the file itself must be authenticated, for
+// example signed by the reader. See verifier.Verifier.WithTrustedSource.
 func (v *Verifier) WithTrustedSource() *Verifier {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.trustedSource = true
+	return v
+}
+
+// WithCompromisedKeysAllowed configures the verifier to accept documents signed with
+// a key that is known to be compromised. See Reader.AllowCompromisedKeys.
+func (v *Verifier) WithCompromisedKeysAllowed() *Verifier {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.allowCompromisedKeys = true
 	return v
 }
 
@@ -489,6 +622,7 @@ func NewSampleDocument() (*Document, error) {
 	return &Document{documentEx: documentEx}, nil
 }
 
+// DocumentExJson returns the document and its session as JSON.
 func (doc *Document) DocumentExJson() (jsonData []byte, err error) {
 	if doc.documentEx == nil {
 		return nil, fmt.Errorf("[DocumentJson] No document available")
@@ -512,6 +646,8 @@ func (doc *Document) SummaryJson() (jsonData []byte, err error) {
 	return jsonData, err
 }
 
+// DocumentExCbor returns the document and its session as CBOR, the format Verifier.Verify
+// accepts.
 func (doc *Document) DocumentExCbor() (cborData []byte, err error) {
 	if doc.documentEx == nil {
 		return nil, fmt.Errorf("[DocumentExCbor] No document available")

@@ -3,10 +3,46 @@ package document
 import (
 	"bytes"
 	"encoding/asn1"
+	"errors"
 	"testing"
 
 	cbor "github.com/fxamacker/cbor/v2"
 )
+
+func TestCBORImportSizeLimit(t *testing.T) {
+	data := make([]byte, MaxCBORSize+1)
+	if _, _, err := UnmarshalVerifiableDoc(data); !errors.Is(err, ErrCBORTooLarge) {
+		t.Errorf("UnmarshalVerifiableDoc: got %v, want ErrCBORTooLarge", err)
+	}
+	if _, err := NewDocumentFromCbor(data); !errors.Is(err, ErrCBORTooLarge) {
+		t.Errorf("NewDocumentFromCbor: got %v, want ErrCBORTooLarge", err)
+	}
+	if _, err := NewChipAuthEvidenceFromCbor(data); !errors.Is(err, ErrCBORTooLarge) {
+		t.Errorf("NewChipAuthEvidenceFromCbor: got %v, want ErrCBORTooLarge", err)
+	}
+	// At the limit, the malformed envelope should reach the CBOR decoder.
+	if _, _, err := UnmarshalVerifiableDoc(data[:MaxCBORSize]); err == nil || errors.Is(err, ErrCBORTooLarge) {
+		t.Errorf("UnmarshalVerifiableDoc at the limit: expected a decode error, got %v", err)
+	}
+}
+
+func TestCBORExportFileSizeLimit(t *testing.T) {
+	for _, tc := range []struct {
+		size int
+		want error
+	}{
+		{MaxCBORFileSize, nil},
+		{MaxCBORFileSize + 1, ErrCBORFileTooLarge},
+	} {
+		docEx := DocumentEx{Document: Document{Mf: MasterFile{Lds1: LDS1{Dg2: &DG2{RawData: make([]byte, tc.size)}}}}}
+		if _, err := docEx.Document.ToCbor(); !errors.Is(err, tc.want) {
+			t.Errorf("Document.ToCbor with a %d-byte DG2: got %v, want %v", tc.size, err, tc.want)
+		}
+		if _, err := docEx.ToCbor(); !errors.Is(err, tc.want) {
+			t.Errorf("DocumentEx.ToCbor with a %d-byte DG2: got %v, want %v", tc.size, err, tc.want)
+		}
+	}
+}
 
 func TestDocumentExToCbor(t *testing.T) {
 	var docEx DocumentEx
@@ -288,5 +324,36 @@ func TestDocumentExFromCborChecksumMismatch(t *testing.T) {
 	_, _, err = UnmarshalVerifiableDoc(corrupted)
 	if err == nil {
 		t.Error("expected checksum mismatch error for corrupted payload")
+	}
+}
+
+func TestDocumentExExportEvidenceSizeLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		documentSize, evidenceSize int
+	}{
+		{"oversized evidence", 0, MaxCBORSize},
+		{"only combined envelope oversized", MaxCBORFileSize, MaxCBORSize - MaxCBORFileSize/2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var doc DocumentEx
+			doc.Document.Mf.Lds1.Dg2 = &DG2{RawData: make([]byte, tc.documentSize)}
+			doc.Session.ChipAuthResult = &ChipAuthResult{Evidence: &ChipAuthEvidence{SmRapdu: make([]byte, tc.evidenceSize)}}
+			if _, err := doc.Document.ToCbor(); err != nil {
+				t.Fatalf("document alone must fit: %v", err)
+			}
+			evidence, err := doc.Session.ChipAuthEvidenceToCbor()
+			if tc.evidenceSize == MaxCBORSize {
+				if evidence != nil || !errors.Is(err, ErrCBORTooLarge) {
+					t.Fatalf("oversized evidence: got %d bytes, err=%v", len(evidence), err)
+				}
+			} else if err != nil {
+				t.Fatalf("evidence alone must fit: %v", err)
+			}
+			data, err := doc.ToCbor()
+			if data != nil || !errors.Is(err, ErrCBORTooLarge) {
+				t.Fatalf("combined export: got %d bytes, err=%v, want no bytes and ErrCBORTooLarge", len(data), err)
+			}
+		})
 	}
 }

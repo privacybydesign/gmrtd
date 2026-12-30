@@ -3,7 +3,6 @@ package chipauth
 
 import (
 	"bytes"
-	"crypto/elliptic"
 	"encoding/asn1"
 	"errors"
 	"fmt"
@@ -18,15 +17,19 @@ import (
 	"github.com/gmrtd/gmrtd/utils"
 )
 
+// ChipAuth runs Chip Authentication against a chip over an NFC session, using the security
+// infos from the document's DG14. Create one with NewChipAuth.
 type ChipAuth struct {
-	keyGeneratorEc cryptoutils.KeyGeneratorEcFn
+	keyGeneratorEc func(*cryptoutils.Curve) (cryptoutils.EcKeypair, error)
 	nfcSession     **iso7816.NfcSession
 	document       **document.Document
 }
 
+// NewChipAuth returns a ChipAuth for the given NFC session and document. It sends nothing
+// to the chip; call DoChipAuth to run the protocol.
 func NewChipAuth(nfc *iso7816.NfcSession, doc *document.Document) *ChipAuth {
 	var chipAuth ChipAuth
-	chipAuth.keyGeneratorEc = cryptoutils.KeyGeneratorEc
+	chipAuth.keyGeneratorEc = (*cryptoutils.Curve).GenerateKey
 	chipAuth.nfcSession = &nfc
 	chipAuth.document = &doc
 	return &chipAuth
@@ -48,6 +51,9 @@ type caEcdhEvidence struct {
 }
 
 func selectChipAuthParams(doc *document.Document) (*ChipAuthParams, error) {
+	if doc == nil || doc.Mf.Lds1.Dg14 == nil || doc.Mf.Lds1.Dg14.SecInfos == nil {
+		return nil, fmt.Errorf("[selectChipAuthParams] DG14 security infos are required")
+	}
 	secInfos := doc.Mf.Lds1.Dg14.SecInfos
 
 	caInfo, caAlgInfo, algInferred, err := resolveCAInfo(secInfos)
@@ -68,6 +74,17 @@ func selectChipAuthParams(doc *document.Document) (*ChipAuthParams, error) {
 	}, nil
 }
 
+// DoChipAuth performs Chip Authentication using the parameters advertised in DG14. Only the
+// ECDH variant is implemented; a DH key is reported as an error.
+//
+// On success it replaces the NFC session's secure messaging with keys derived from the CA
+// key agreement, confirms them with a SELECT of DG14, and returns a result with Success set
+// and the captured Evidence (see VerifyEvidence). It returns (nil, nil) without sending
+// anything if DG14 is absent or advertises no CA info or CA public key. On failure it
+// returns the error with a non-nil result whose Success is false, and the session's secure
+// messaging is put back as it was before the call, even if the failure came after the new keys
+// were installed (e.g. the confirming SELECT failed). The chip may already have discarded its
+// session keys at that point, so later commands on the session can fail.
 func (chipAuth *ChipAuth) DoChipAuth() (result *document.ChipAuthResult, err error) {
 	if !caAdvertised(*chipAuth.document) {
 		slog.Debug("doChipAuth - skipping CA as not advertised")
@@ -77,6 +94,14 @@ func (chipAuth *ChipAuth) DoChipAuth() (result *document.ChipAuthResult, err err
 
 	// setup the result (but mark as !success)
 	result = &document.ChipAuthResult{Success: false}
+
+	// Keys from a CA that was not confirmed must not stay in use.
+	prior := (*chipAuth.nfcSession).SM()
+	defer func() {
+		if err != nil {
+			(*chipAuth.nfcSession).SetSecureMessaging(prior)
+		}
+	}()
 
 	if (*chipAuth.nfcSession).SM() != nil {
 		slog.Debug("doChipAuth", "SM(pre)", (*chipAuth.nfcSession).SM().String())
@@ -273,6 +298,8 @@ func selectCAPubKeyInfo(caInfo *document.ChipAuthenticationInfo, caAlgInfo *CaAl
 	return nil, fmt.Errorf("[selectCAPubKeyInfo] unable to locate public key (oid:%s) (keyId:%s)", caAlgInfo.targetOid.String(), caInfo.KeyId)
 }
 
+// CaAlgorithmInfo describes a Chip Authentication protocol OID: its key-agreement type
+// (DH/ECDH), cipher and key size. Its fields are internal to the package.
 type CaAlgorithmInfo struct {
 	targetOid   asn1.ObjectIdentifier
 	cipherAlg   cryptoutils.BlockCipherAlg
@@ -303,7 +330,22 @@ func algInfo(oid asn1.ObjectIdentifier) (*CaAlgorithmInfo, error) {
 	return &out, nil
 }
 
-func (chipAuth *ChipAuth) doMseSetKAT(curve *elliptic.Curve, termKeypair cryptoutils.EcKeypair, caInfo *document.ChipAuthenticationInfo) error {
+// keyReference encodes a Chip Authentication key ID as the value of the key reference (0x84):
+// an unsigned big-endian integer of at least one byte, so a negative key ID is an error.
+// big.Int.Bytes alone would send key ID 0 as an empty reference, and a negative key ID as its
+// absolute value, which names a different key.
+func keyReference(keyId *big.Int) ([]byte, error) {
+	switch keyId.Sign() {
+	case -1:
+		return nil, fmt.Errorf("[keyReference] negative key ID (%s)", keyId)
+	case 0:
+		return []byte{0x00}, nil
+	default:
+		return keyId.Bytes(), nil
+	}
+}
+
+func (chipAuth *ChipAuth) doMseSetKAT(termPubKey []byte, caInfo *document.ChipAuthenticationInfo) error {
 	// MSE:Set KAT
 	//
 	// INS: 0x22
@@ -316,18 +358,21 @@ func (chipAuth *ChipAuth) doMseSetKAT(curve *elliptic.Curve, termKeypair cryptou
 
 	var nodes *tlv.TlvNodes = &tlv.TlvNodes{}
 
-	nodes.AddNode(tlv.NewTlvSimpleNode(0x91, cryptoutils.EncodeX962EcPoint(*curve, termKeypair.Pub)))
+	nodes.AddNode(tlv.NewTlvSimpleNode(0x91, termPubKey))
 
 	// specify key-id (if required)
 	if caInfo.KeyId != nil {
-		nodes.AddNode(tlv.NewTlvSimpleNode(0x84, caInfo.KeyId.Bytes()))
+		keyRef, err := keyReference(caInfo.KeyId)
+		if err != nil {
+			return fmt.Errorf("[doMseSetKAT] keyReference error: %w", err)
+		}
+		nodes.AddNode(tlv.NewTlvSimpleNode(0x84, keyRef))
 	}
 
 	// MSE:Set KAT (0x41A6: Set Key Agreement Template for computation)
-	// NB same as 'MseSetAT'
-	err := (*chipAuth.nfcSession).MseSetAT(0x41, 0xA6, nodes.Encode())
+	err := (*chipAuth.nfcSession).MseSetKAT(nodes.Encode())
 	if err != nil {
-		return fmt.Errorf("[doMseSetKAT] MseSetAT error: %w", err)
+		return fmt.Errorf("[doMseSetKAT] MseSetKAT error: %w", err)
 	}
 
 	return nil
@@ -351,7 +396,11 @@ func (chipAuth *ChipAuth) doMseSetAT(caInfo *document.ChipAuthenticationInfo) er
 	nodes.AddNode(tlv.NewTlvSimpleNode(0x80, oid.OidBytes(caInfo.Protocol)))
 	// specify key-id (if required)
 	if caInfo.KeyId != nil {
-		nodes.AddNode(tlv.NewTlvSimpleNode(0x84, caInfo.KeyId.Bytes()))
+		keyRef, err := keyReference(caInfo.KeyId)
+		if err != nil {
+			return fmt.Errorf("[doMseSetAT] keyReference error: %w", err)
+		}
+		nodes.AddNode(tlv.NewTlvSimpleNode(0x84, keyRef))
 	}
 
 	// MSE:Set AT (0x41A4: Chip Authentication)
@@ -360,19 +409,19 @@ func (chipAuth *ChipAuth) doMseSetAT(caInfo *document.ChipAuthenticationInfo) er
 	return err
 }
 
-func (chipAuth *ChipAuth) doMseSetATAndGeneralAuthenticate(curve *elliptic.Curve, termKeypair cryptoutils.EcKeypair, info *document.ChipAuthenticationInfo) error {
+func (chipAuth *ChipAuth) doMseSetATAndGeneralAuthenticate(termPubKey []byte, info *document.ChipAuthenticationInfo) error {
 	if err := chipAuth.doMseSetAT(info); err != nil {
 		return fmt.Errorf("[doCaEcdh] doMseSetAT error: %w", err)
 	}
 
-	if err := chipAuth.doGeneralAuthenticate(curve, termKeypair); err != nil {
+	if err := chipAuth.doGeneralAuthenticate(termPubKey); err != nil {
 		return fmt.Errorf("[doCaEcdh] doGeneralAuthenticate error: %w", err)
 	}
 
 	return nil
 }
 
-func (chipAuth *ChipAuth) doGeneralAuthenticate(curve *elliptic.Curve, termKeypair cryptoutils.EcKeypair) error {
+func (chipAuth *ChipAuth) doGeneralAuthenticate(termPubKey []byte) error {
 	// General Authenticate
 	//
 	// INS: 0x86
@@ -386,7 +435,7 @@ func (chipAuth *ChipAuth) doGeneralAuthenticate(curve *elliptic.Curve, termKeypa
 
 	slog.Debug("doGeneralAuthenticate")
 
-	rApduBytes, err := (*chipAuth.nfcSession).GeneralAuthenticate(false, encodeDynAuthData(0x80, cryptoutils.EncodeX962EcPoint(*curve, termKeypair.Pub)))
+	rApduBytes, err := (*chipAuth.nfcSession).GeneralAuthenticate(false, encodeDynAuthData(0x80, termPubKey))
 	if err != nil {
 		return fmt.Errorf("[doGeneralAuthenticate] GeneralAuthenticate error: %w", err)
 	}
@@ -407,22 +456,70 @@ func (chipAuth *ChipAuth) doGeneralAuthenticate(curve *elliptic.Curve, termKeypa
 	return nil
 }
 
-func deriveSessionKeys(curve *elliptic.Curve, termKeypair cryptoutils.EcKeypair, chipPubKey *cryptoutils.EcPoint, caAlgInfo *CaAlgorithmInfo) (ksEnc []byte, ksMac []byte) {
-	sharedSecret := cryptoutils.EcDhSharedSecret(termKeypair.Pri, chipPubKey, *curve)
+func deriveSessionKeys(curve *cryptoutils.Curve, termPri []byte, chipPubKey *cryptoutils.EcPoint, caAlgInfo *CaAlgorithmInfo) (ksEnc []byte, ksMac []byte, err error) {
+	sharedSecret, err := curve.SharedSecret(termPri, chipPubKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("[deriveSessionKeys] %w", err)
+	}
 	ksEnc = cryptoutils.KDF(sharedSecret, cryptoutils.KDF_COUNTER_KSENC, caAlgInfo.cipherAlg, caAlgInfo.keySizeBits)
 	ksMac = cryptoutils.KDF(sharedSecret, cryptoutils.KDF_COUNTER_KSMAC, caAlgInfo.cipherAlg, caAlgInfo.keySizeBits)
-	return ksEnc, ksMac
+	return ksEnc, ksMac, nil
 }
 
-// performs Chip Authentication in ECDH mode
-// NB we currently implement the AES (2) APDU approach, which should also work for TDES
-//   - we also have special-case handling where we use MSE-SetKAT if the algorithm was inferred and the mode is 3DES-CBC
+// doCaKeyAgreement sends the Chip Authentication commands that hand the terminal's ephemeral
+// public key to the chip (ICAO 9303-11 6.2.4):
+//   - MSE:Set KAT, when the algorithm was inferred and the mode is 3DES-CBC
+//   - otherwise MSE:Set AT followed by GENERAL AUTHENTICATE, restarted once from MSE:Set AT
+//     if the chip rejects the extended Le of GENERAL AUTHENTICATE
+//   - in 3DES mode, if the chip refuses MSE:Set AT with a status word, MSE:Set KAT. Some 3DES
+//     chips implement only MSE:Set KAT, and both routes derive the same session keys. Transport
+//     and secure messaging failures are not retried.
+func (chipAuth *ChipAuth) doCaKeyAgreement(termPubKey []byte, params *ChipAuthParams) error {
+	is3DES := params.Info.Protocol.Equal(oid.OidCaEcdh3DesCbcCbc)
+
+	if params.AlgInferred && is3DES {
+		if err := chipAuth.doMseSetKAT(termPubKey, params.Info); err != nil {
+			return fmt.Errorf("[doCaEcdh] doMseSetKAT error: %w", err)
+		}
+		return nil
+	}
+
+	err := chipAuth.doMseSetATAndGeneralAuthenticate(termPubKey, params.Info)
+	if errors.Is(err, iso7816.ErrExtendedLeRejected) {
+		// the chip may have aborted CA when rejecting the extended Le, so restart from
+		// MSE:Set AT - the session now uses a short Le for GENERAL AUTHENTICATE
+		slog.Warn("[doCaEcdh] extended Le rejected, restarting Chip Authentication with short Le")
+		err = chipAuth.doMseSetATAndGeneralAuthenticate(termPubKey, params.Info)
+	}
+
+	var refused *iso7816.StatusError
+	if is3DES && errors.As(err, &refused) && refused.Command == iso7816.CmdMseSetAT {
+		slog.Warn("[doCaEcdh] MSE:Set AT refused in 3DES mode, falling back to MSE:Set KAT", "status", fmt.Sprintf("%04x", refused.Status))
+		if errKAT := chipAuth.doMseSetKAT(termPubKey, params.Info); errKAT != nil {
+			return katFallbackError(err, errKAT)
+		}
+		return nil
+	}
+
+	return err
+}
+
+// katFallbackError reports a failed MSE:Set KAT fallback along with the MSE:Set AT refusal that
+// led to it. The refusal is wrapped only if MSE:Set KAT was refused too: when the MSE:Set KAT
+// exchange broke, errors.As must not find a StatusError, which would report a refusal by the chip.
+func katFallbackError(errSetAT, errSetKAT error) error {
+	var refused *iso7816.StatusError
+	if errors.As(errSetKAT, &refused) {
+		return fmt.Errorf("%w; [doCaEcdh] MSE:Set KAT fallback: %w", errSetAT, errSetKAT)
+	}
+	return fmt.Errorf("%v; [doCaEcdh] MSE:Set KAT fallback: %w", errSetAT, errSetKAT)
+}
+
+// performs Chip Authentication in ECDH mode (see doCaKeyAgreement for the commands sent)
 func (chipAuth *ChipAuth) doCaEcdh(params *ChipAuthParams) (evidence *caEcdhEvidence, err error) {
 	slog.Debug("doCaEcdh", "OID", params.Info.Protocol.String())
 
-	var curve *elliptic.Curve
-	var chipPubKey *cryptoutils.EcPoint
-	curve, chipPubKey, err = params.PubKeyInfo.ChipAuthenticationPublicKey.EcCurveAndPubKey(true)
+	curve, chipPubKey, err := params.PubKeyInfo.ChipAuthenticationPublicKey.EcPubKey(true)
 	if err != nil {
 		return nil, fmt.Errorf("[doCaEcdh] EcCurveAndPubKey error: %w", err)
 	}
@@ -430,34 +527,30 @@ func (chipAuth *ChipAuth) doCaEcdh(params *ChipAuthParams) (evidence *caEcdhEvid
 	slog.Debug("doCaEcdh", "chipPubKey", chipPubKey.String())
 
 	// generate ephemeral key
-	var termKeypair cryptoutils.EcKeypair = chipAuth.keyGeneratorEc(*curve)
+	termKeypair, err := chipAuth.keyGeneratorEc(curve)
+	if err != nil {
+		return nil, fmt.Errorf("[doCaEcdh] %w", err)
+	}
+	termPubKey, err := curve.EncodePoint(termKeypair.Pub)
+	if err != nil {
+		return nil, fmt.Errorf("[doCaEcdh] %w", err)
+	}
 
 	evidence = &caEcdhEvidence{
 		termPri:    bytes.Clone(termKeypair.Pri),
-		termPubKey: cryptoutils.EncodeX962EcPoint(*curve, termKeypair.Pub),
+		termPubKey: termPubKey,
 	}
 
 	slog.Debug("doCaEcdh", "algInferred", params.AlgInferred)
 
-	if params.AlgInferred && params.Info.Protocol.Equal(oid.OidCaEcdh3DesCbcCbc) {
-		err = chipAuth.doMseSetKAT(curve, termKeypair, params.Info)
-		if err != nil {
-			return nil, fmt.Errorf("[doCaEcdh] doMseSetKAT error: %w", err)
-		}
-	} else {
-		err = chipAuth.doMseSetATAndGeneralAuthenticate(curve, termKeypair, params.Info)
-		if errors.Is(err, iso7816.ErrExtendedLeRejected) {
-			// the chip may have aborted CA when rejecting the extended Le, so restart from
-			// MSE:Set AT - the session now uses a short Le for GENERAL AUTHENTICATE
-			slog.Warn("[doCaEcdh] extended Le rejected, restarting Chip Authentication with short Le")
-			err = chipAuth.doMseSetATAndGeneralAuthenticate(curve, termKeypair, params.Info)
-		}
-		if err != nil {
-			return nil, err
-		}
+	if err = chipAuth.doCaKeyAgreement(termPubKey, params); err != nil {
+		return nil, err
 	}
 
-	ksEnc, ksMac := deriveSessionKeys(curve, termKeypair, chipPubKey, params.AlgInfo)
+	ksEnc, ksMac, err := deriveSessionKeys(curve, termKeypair.Pri, chipPubKey, params.AlgInfo)
+	if err != nil {
+		return nil, fmt.Errorf("[doCaEcdh] %w", err)
+	}
 
 	// setup secure-messaging
 	// NB no need to set SSC for ChipAuth
@@ -503,6 +596,9 @@ func (chipAuth *ChipAuth) doCaEcdh(params *ChipAuthParams) (evidence *caEcdhEvid
 	return evidence, nil
 }
 
+// maxEvidenceFieldLen bounds each untrusted evidence field accepted by VerifyEvidence.
+const maxEvidenceFieldLen = 1024
+
 // VerifyEvidence verifies the internal cryptographic consistency of Chip Authentication
 // evidence captured during a previous NFC session. It requires only the Document (which
 // supplies the chip's EC public key from DG14).
@@ -523,16 +619,11 @@ func (chipAuth *ChipAuth) doCaEcdh(params *ChipAuthParams) (evidence *caEcdhEvid
 // before it can respond, but the command is not captured in the evidence, so the
 // verifier cannot check this.
 //
-// This function is therefore best understood as tamper-detection on evidence captured
-// by a trusted terminal: any post-capture modification to any field breaks the MAC
-// chain. It must be paired with Passive Authentication (binding DG14 to a CSCA chain)
-// and trust in the capturing terminal for the overall claim to be meaningful.
-//
-// This function does not perform replay detection. Applications should implement
-// their own checks (e.g. tracking previously seen evidence) to prevent a valid
-// evidence payload from being replayed.
-const maxEvidenceFieldLen = 1024
-
+// Nor does it detect tampering: anyone with the evidence can change any field and compute
+// a new MAC with TermPri. A result only means something when the evidence came, unaltered,
+// from a terminal the caller trusts, and DG14 passed Passive Authentication. Tracking
+// evidence already seen doesn't help against forgery, since new evidence costs nothing to
+// make.
 func VerifyEvidence(doc *document.Document, evidence *document.ChipAuthEvidence) (*document.ChipAuthResult, error) {
 	if evidence == nil {
 		return nil, fmt.Errorf("[VerifyEvidence] evidence is nil")
@@ -553,31 +644,31 @@ func VerifyEvidence(doc *document.Document, evidence *document.ChipAuthEvidence)
 		return nil, fmt.Errorf("[VerifyEvidence] selectChipAuthParams error: %w", err)
 	}
 
-	var curve *elliptic.Curve
-	var chipPubKey *cryptoutils.EcPoint
-	curve, chipPubKey, err = params.PubKeyInfo.ChipAuthenticationPublicKey.EcCurveAndPubKey(true)
+	curve, chipPubKey, err := params.PubKeyInfo.ChipAuthenticationPublicKey.EcPubKey(true)
 	if err != nil {
 		return nil, fmt.Errorf("[VerifyEvidence] EcCurveAndPubKey error: %w", err)
 	}
+	if err = curve.CheckScalarLen(evidence.TermPri); err != nil {
+		return nil, fmt.Errorf("[VerifyEvidence] TermPri: %w", err)
+	}
 
 	// reconstruct the terminal keypair from the evidence
-	termPub, err := cryptoutils.DecodeX962EcPoint(*curve, evidence.TermPubKey)
+	termPub, err := curve.DecodePoint(evidence.TermPubKey)
 	if err != nil {
-		return nil, fmt.Errorf("[VerifyEvidence] DecodeX962EcPoint error: %w", err)
+		return nil, fmt.Errorf("[VerifyEvidence] DecodePoint error: %w", err)
+	}
+
+	// derive the terminal public key and the session keys from the private key
+	expTermPub, errPub := curve.ScalarBaseMult(evidence.TermPri)
+	ksEnc, ksMac, errKeys := deriveSessionKeys(curve, evidence.TermPri, chipPubKey, params.AlgInfo)
+	if err = errors.Join(errPub, errKeys); err != nil {
+		return nil, fmt.Errorf("[VerifyEvidence] TermPri: %w", err)
 	}
 
 	// verify that the terminal public key is consistent with the private key
-	expX, expY := (*curve).ScalarBaseMult(evidence.TermPri)
-	if termPub.X.Cmp(expX) != 0 || termPub.Y.Cmp(expY) != 0 {
+	if !termPub.Equal(*expTermPub) {
 		return nil, fmt.Errorf("[VerifyEvidence] terminal public key does not match private key")
 	}
-
-	termKeypair := cryptoutils.EcKeypair{
-		Pri: evidence.TermPri,
-		Pub: termPub,
-	}
-
-	ksEnc, ksMac := deriveSessionKeys(curve, termKeypair, chipPubKey, params.AlgInfo)
 
 	sm, err := iso7816.NewSecureMessaging(params.AlgInfo.cipherAlg, ksEnc, ksMac)
 	if err != nil {

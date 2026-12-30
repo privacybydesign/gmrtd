@@ -1,3 +1,10 @@
+// Package reader drives a complete MRTD read over an NFC session: selecting the
+// application, PACE or BAC access control, reading EF.COM, EF.SOD and the data groups,
+// Chip and Active Authentication, and Passive Authentication against a CSCA
+// certificate pool.
+//
+// Access control fails closed: ReadDocument returns an error, before any data group is
+// read, if no secure messaging is established.
 package reader
 
 import (
@@ -6,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 
 	"github.com/gmrtd/gmrtd/activeauth"
@@ -41,22 +49,30 @@ import (
 //TR-03110], they can be accessed only after TAv1 was performed successfully. For this purpose, the EF.CVCA
 //file SHALL be read first in order to obtain the information required for performing TAv1.
 
-const MRTDFileIdCardAccess = uint16(0x011C)
-const MRTDFileIdCardSecurity = uint16(0x011D)
-const MRTDFileIdEFSOD = uint16(0x011D)
-const MRTDFileIdEFCOM = uint16(0x011E)
-const MRTDFileIdEFDIR = uint16(0x2F00)
+// File identifiers of the MRTD elementary files (ICAO Doc 9303 Part 10).
+//
+// EF.CardAccess, EF.CardSecurity and EF.DIR are in the master file; EF.COM, EF.SOD and
+// the data groups are in the eMRTD application. EF.CardSecurity and EF.SOD share the
+// file identifier 0x011D because they are in different directories.
+const (
+	MRTDFileIdCardAccess   = uint16(0x011C)
+	MRTDFileIdCardSecurity = uint16(0x011D)
+	MRTDFileIdEFSOD        = uint16(0x011D)
+	MRTDFileIdEFCOM        = uint16(0x011E)
+	MRTDFileIdEFDIR        = uint16(0x2F00)
 
-const MRTDFileIdDG1 = uint16(0x0101)
-const MRTDFileIdDG2 = uint16(0x0102)
-const MRTDFileIdDG7 = uint16(0x0107)
-const MRTDFileIdDG11 = uint16(0x010B)
-const MRTDFileIdDG12 = uint16(0x010C)
-const MRTDFileIdDG13 = uint16(0x010D)
-const MRTDFileIdDG14 = uint16(0x010E)
-const MRTDFileIdDG15 = uint16(0x010F)
-const MRTDFileIdDG16 = uint16(0x0110)
+	MRTDFileIdDG1  = uint16(0x0101)
+	MRTDFileIdDG2  = uint16(0x0102)
+	MRTDFileIdDG7  = uint16(0x0107)
+	MRTDFileIdDG11 = uint16(0x010B)
+	MRTDFileIdDG12 = uint16(0x010C)
+	MRTDFileIdDG13 = uint16(0x010D)
+	MRTDFileIdDG14 = uint16(0x010E)
+	MRTDFileIdDG15 = uint16(0x010F)
+	MRTDFileIdDG16 = uint16(0x0110)
+)
 
+// MRTD_AID is the application identifier of the eMRTD (LDS1) application.
 const MRTD_AID = "A0000002471001"
 
 // Maps DG (1-16) to File Identifier
@@ -75,7 +91,8 @@ var dgToFileId = map[int]uint16{
 // Reader is not safe for concurrent use: it is a single-use, single-goroutine
 // object for driving one document read. The mu mutex guards the mutable
 // configuration fields below (set via SkipPace/SkipImages/
-// AllowBacFallbackOnPaceError/RequireAuthenticDocument/WithAAChallenge) and serialises ReadDocument, so
+// AllowBacFallbackOnPaceError/RequireAuthenticDocument/AllowCompromisedKeys/WithAAChallenge)
+// and serialises ReadDocument, so
 // a Reader that is accidentally shared and called from multiple goroutines
 // fails safe (calls queue up) rather than corrupting the Go heap - see
 // mobile.Reader for the same concern one layer up, which is where callers are
@@ -90,9 +107,12 @@ type Reader struct {
 	skipImages                  bool // skip image DGs (DG2, DG7)
 	allowBacFallbackOnPaceError bool // permit BAC after a recorded PACE error
 	requireAuthenticDocument    bool // fail ReadDocument unless the document is verifiably authentic
+	allowCompromisedKeys        bool // accept documents signed with a key known to be compromised
 	aaChallenge                 []byte
 }
 
+// NewReader returns a Reader that reads a document over nfc, reports progress to status,
+// and performs Passive Authentication against cscaCertPool.
 func NewReader(status ReaderStatus, nfc *iso7816.NfcSession, cscaCertPool cms.CertPool) *Reader {
 	var reader Reader
 	reader.status = status
@@ -101,12 +121,20 @@ func NewReader(status ReaderStatus, nfc *iso7816.NfcSession, cscaCertPool cms.Ce
 	return &reader
 }
 
+// SkipPace configures the reader to use BAC even when the chip supports PACE. BAC needs an
+// MRZ password, so with a CAN, ReadDocument fails with ErrNoSecureMessaging. PACE-CAM is
+// skipped with the rest of PACE, so RequireAuthenticDocument then only counts AA and CA,
+// where the document offers them: a document whose only chip authentication is PACE-CAM
+// passes on Passive Authentication alone, and a clone of it is not detected.
 func (reader *Reader) SkipPace() {
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
 	reader.skipPace = true
 }
 
+// SkipImages configures the reader not to read the image data groups (DG2 and DG7). Without
+// it, the data is not trusted (DocumentSummary.DataTrusted) when EF.SOD lists one of them and
+// the chip does not return it.
 func (reader *Reader) SkipImages() {
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
@@ -115,7 +143,9 @@ func (reader *Reader) SkipImages() {
 
 // AllowBacFallbackOnPaceError configures the reader to continue to BAC when
 // PACE is attempted and fails. The default is fail-closed: a PACE error stops
-// ReadDocument before BAC. Session.PaceErr is still recorded either way.
+// ReadDocument before BAC. Session.PaceErr is still recorded either way. BAC
+// itself always fails closed: if it fails, or cannot run because the password
+// is not an MRZ (e.g. CAN), ReadDocument returns an error.
 func (reader *Reader) AllowBacFallbackOnPaceError() {
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
@@ -127,13 +157,21 @@ func (reader *Reader) AllowBacFallbackOnPaceError() {
 //
 //   - the data is not trusted (DocumentSummary.DataTrusted is false: Passive
 //     Authentication or Document.Verify failed), or
-//   - chip authentication (AA, CA or PACE-CAM) was attempted but none verifiably
-//     succeeded (Session.VerifiedChipAuthStatus is CHIP_AUTH_STATUS_NONE).
+//   - chip authentication (AA, CA or PACE-CAM) was attempted, or DG14 lists PACE-CAM
+//     and SkipPace is not set, but none verifiably succeeded
+//     (Session.VerifiedChipAuthStatus is CHIP_AUTH_STATUS_NONE).
 //
 // A failure of one method is tolerated when another succeeds, and a document that
 // offers no chip authentication method passes when its data is trusted: AA, CA and
-// PACE-CAM are optional in ICAO 9303. A clone cannot hide chip authentication
-// support, since DG14/DG15 are covered by the SOD.
+// PACE-CAM are optional in ICAO 9303.
+//
+// AA and CA are attempted when DG15 and DG14 offer them, and Passive Authentication
+// covers both files, so a clone cannot hide them. PACE is chosen from EF.CardAccess,
+// which is not signed, so a clone can leave PACE-CAM out of it, or leave the file out
+// to get BAC; checking DG14 for PACE-CAM catches both. A document that lists PACE-CAM
+// only in EF.CardAccess and EF.CardSecurity is not covered, since neither file is in
+// EF.SOD and a clone can leave both out. SkipPace skips PACE-CAM with the rest of
+// PACE, which leaves AA and CA.
 //
 // A method the document offers but gmrtd cannot perform (e.g. an unsupported AA
 // signature algorithm) counts as failed, so such a genuine document is rejected.
@@ -143,6 +181,17 @@ func (reader *Reader) RequireAuthenticDocument() {
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
 	reader.requireAuthenticDocument = true
+}
+
+// AllowCompromisedKeys configures the reader to accept documents signed with a key that is
+// known to be compromised (see package compromisedkeys). Anyone may have forged such a
+// document, so by default Passive Authentication fails with
+// passiveauth.ErrCertificateCompromised. The match is reported either way, in
+// PassiveAuthSummary.CompromisedKeyCheck, which the caller should then act on.
+func (reader *Reader) AllowCompromisedKeys() {
+	reader.mu.Lock()
+	defer reader.mu.Unlock()
+	reader.allowCompromisedKeys = true
 }
 
 // WithAAChallenge sets a caller-supplied 8-byte RND.IFD challenge for Active
@@ -168,6 +217,8 @@ func (reader *Reader) WithAAChallenge(challenge []byte) (*Reader, error) {
 	return reader, nil
 }
 
+// ReaderState is the state of one ReadDocument call: the card's ATR and ATS, the password
+// used for access control, and the document being read.
 type ReaderState struct {
 	atr      []byte
 	ats      []byte
@@ -175,7 +226,9 @@ type ReaderState struct {
 	docEx    *document.DocumentEx
 }
 
-func NewReaderState(atr []byte, ats []byte, password *password.Password) *ReaderState {
+// NewReaderState returns the initial state for reading a document with the given ATR, ATS
+// and password.
+func NewReaderState(atr, ats []byte, password *password.Password) *ReaderState {
 	var out ReaderState
 
 	out.atr = bytes.Clone(atr)
@@ -186,10 +239,20 @@ func NewReaderState(atr []byte, ats []byte, password *password.Password) *Reader
 	return &out
 }
 
-// reads the document using the specified transceiver and password
-// - also performs doc.Verify() and Passive Authentication!
-// NB returns partial data (docEx, apduLog) in the event of an error
-func (reader *Reader) ReadDocument(password *password.Password, atr []byte, ats []byte) (docEx *document.DocumentEx, apduLog *iso7816.ApduLog, err error) {
+// ReadDocument reads the document using password for access control, then runs Chip and
+// Active Authentication, Document.Verify and Passive Authentication. atr and ats are the
+// card's answer to reset and answer to select, if available, and may be empty.
+//
+// Access control fails closed, before any LDS file is read: a PACE error (unless
+// AllowBacFallbackOnPaceError is set), a BAC error, or no secure messaging at all (e.g. a CAN
+// password with PACE skipped or unavailable, see ErrNoSecureMessaging) returns an error, and
+// Session.PaceErr / Session.BacErr still record the cause.
+//
+// On error, docEx and apduLog are still returned, holding whatever was read before the
+// failure, e.g. for diagnostics or to show why RequireAuthenticDocument rejected a document
+// (ErrDocumentNotAuthentic). A document from a read that failed part way is incomplete and
+// may not have been through Passive Authentication: never treat it as a successful read.
+func (reader *Reader) ReadDocument(password *password.Password, atr, ats []byte) (docEx *document.DocumentEx, apduLog *iso7816.ApduLog, err error) {
 	// Locked for the whole call: Reader is single-use/single-session, and this
 	// also serialises accidental concurrent calls on a shared instance instead
 	// of racing on skipPace/skipImages/aaChallenge and corrupting the heap.
@@ -239,6 +302,8 @@ func (reader *Reader) ReadDocument(password *password.Password, atr []byte, ats 
 	return state.docEx, reader.nfc.ApduLog(), nil
 }
 
+// ReaderStep is one step of a document read. ReadDocument runs its steps in order and stops
+// at the first error.
 type ReaderStep func(*Reader, *ReaderState) error
 
 func runSteps(reader *Reader, state *ReaderState, steps ...ReaderStep) error {
@@ -394,6 +459,10 @@ func readLDS1dgs(reader *Reader, state *ReaderState) (err error) {
 		if err != nil {
 			return fmt.Errorf("[readLDS1dgs] ReadFile(fileId:%d) error: %w", fileId, err)
 		}
+		if dgBytes == nil {
+			// left out of the document: verifyDocument marks it untrusted
+			slog.Warn("DG listed in EF.SOD not found on the chip", "DG", dgHash.DataGroupNumber)
+		}
 
 		err = state.docEx.Document.NewDG(dgHash.DataGroupNumber, dgBytes)
 		if err != nil {
@@ -433,9 +502,21 @@ func performBac(reader *Reader, state *ReaderState) error {
 		return nil
 	}
 	reader.reportPhase(STATUS_PHASE_ACCESS_CONTROL_BAC)
-	// NB errors are just recorded at this point
 	state.docEx.Session.BacResult, state.docEx.Session.BacErr = bac.NewBAC(reader.nfc, &state.docEx.Document, state.password).DoBAC()
-	return nil
+	if reader.nfc.SM() != nil {
+		return nil
+	}
+	// fail closed: no secure messaging after access control, so the rest of the read would go to an
+	// unauthenticated chip (NB Session.BacErr still records a BAC error)
+	if state.docEx.Session.BacErr != nil {
+		return fmt.Errorf("[performBac] BAC failed: %w", state.docEx.Session.BacErr)
+	}
+	// DoBAC skips any password that isn't MRZi (e.g. CAN), so with PACE skipped, unsupported locally or
+	// failed under AllowBacFallbackOnPaceError there is no access control at all
+	if state.docEx.Session.PaceErr != nil {
+		return fmt.Errorf("[performBac] %w (PACE: %w)", ErrNoSecureMessaging, state.docEx.Session.PaceErr)
+	}
+	return fmt.Errorf("[performBac] %w (BAC requires an MRZ password)", ErrNoSecureMessaging)
 }
 
 func performChipAuthentication(reader *Reader, state *ReaderState) error {
@@ -473,19 +554,47 @@ func performPassiveAuthentication(reader *Reader, state *ReaderState) error {
 	// perform passive authentication
 	// NB errors are just recorded at this point
 	reader.reportPhase(STATUS_PHASE_PASSIVE_AUTHENTICATION)
-	state.docEx.Session.PassiveAuthResult, state.docEx.Session.PassiveAuthErr = passiveauth.PassiveAuth(&state.docEx.Document, reader.cscaCertPool)
+	state.docEx.Session.PassiveAuthResult, state.docEx.Session.PassiveAuthErr = passiveauth.PassiveAuthWithConfig(
+		&state.docEx.Document, reader.cscaCertPool, passiveauth.Config{AllowCompromisedKeys: reader.allowCompromisedKeys})
 	return nil
 }
 
 func verifyDocument(reader *Reader, state *ReaderState) error {
 	// NB errors are just recorded at this point - see Session.DocumentVerifyErr / DocumentSummary.DataTrusted
 	reader.reportPhase(STATUS_PHASE_VERIFYING_DOCUMENT)
-	state.docEx.Session.DocumentVerifyErr = state.docEx.Document.Verify()
+	err := state.docEx.Document.Verify()
+	if err == nil {
+		err = reader.verifyImagesRead(&state.docEx.Document)
+	}
+	state.docEx.Session.DocumentVerifyErr = err
 	if state.docEx.Session.DocumentVerifyErr != nil {
 		slog.Error("Document.Verify", "error", state.docEx.Session.DocumentVerifyErr)
 	}
 	return nil
 }
+
+// verifyImagesRead checks that the read returned the images EF.SOD lists, unless SkipImages is
+// set. Document.Verify does not require DG2 and DG7, since a read may skip them, so without this
+// a chip could withhold the holder's face image by answering that DG2 does not exist.
+func (reader *Reader) verifyImagesRead(doc *document.Document) error {
+	lds := &doc.Mf.Lds1
+	if reader.skipImages || lds.Sod == nil {
+		return nil
+	}
+	if lds.Dg2 == nil && lds.Sod.HasDgHash(2) {
+		return fmt.Errorf("[verifyImagesRead] DG2 listed in EF.SOD but not returned by the chip")
+	}
+	if lds.Dg7 == nil && lds.Sod.HasDgHash(7) {
+		return fmt.Errorf("[verifyImagesRead] DG7 listed in EF.SOD but not returned by the chip")
+	}
+	return nil
+}
+
+// ErrNoSecureMessaging is returned (wrapped) by ReadDocument when access control ends without
+// secure messaging and no BAC error to report: BAC only runs with an MRZ password, so a CAN read
+// with PACE skipped, unsupported locally or failed under AllowBacFallbackOnPaceError stops here
+// instead of reading the chip in plain. When PACE was attempted, the PACE error is wrapped too.
+var ErrNoSecureMessaging = errors.New("no secure messaging established after access control")
 
 // ErrDocumentNotAuthentic is returned (wrapped) by ReadDocument when
 // RequireAuthenticDocument is set and the document is not verifiably authentic.
@@ -503,12 +612,50 @@ func checkAuthenticDocument(reader *Reader, state *ReaderState) error {
 			errOrDefault(errors.Join(session.DocumentVerifyErr, session.PassiveAuthErr), "passive authentication unsuccessful"))
 	}
 
-	if chipAuthAttempted(session) && session.VerifiedChipAuthStatus() == document.CHIP_AUTH_STATUS_NONE {
+	if session.VerifiedChipAuthStatus() != document.CHIP_AUTH_STATUS_NONE {
+		return nil
+	}
+
+	if chipAuthAttempted(session) {
 		return fmt.Errorf("[checkAuthenticDocument] %w: chip authentication attempted but not verified: %w", ErrDocumentNotAuthentic,
 			errOrDefault(errors.Join(session.ActiveAuthErr, session.ChipAuthErr, paceCamErr(session)), "no chip authentication method verified"))
 	}
 
+	// SkipPace is the caller's own choice, not a downgrade, and it skips PACE-CAM with the rest of PACE.
+	if !reader.skipPace && dg14ListsPaceCam(state.docEx.Document.Mf.Lds1.Dg14) {
+		return fmt.Errorf("[checkAuthenticDocument] %w: DG14 lists PACE-CAM, but the read did not perform it: %w", ErrDocumentNotAuthentic,
+			paceCamSkipCause(session))
+	}
+
 	return nil
+}
+
+// dg14ListsPaceCam reports whether DG14 lists a PACE-CAM configuration, including one gmrtd
+// cannot perform, which counts as failed. PACE is chosen from EF.CardAccess, which is not
+// signed, and Document.Verify only checks that DG14 contains what EF.CardAccess lists, so a
+// clone can hide PACE-CAM from the read but not from DG14.
+func dg14ListsPaceCam(dg14 *document.DG14) bool {
+	if dg14 == nil || dg14.SecInfos == nil {
+		return false
+	}
+	return slices.ContainsFunc(dg14.SecInfos.PaceInfos, func(info document.PaceInfo) bool {
+		return oid.OidHasPrefix(info.Protocol, oid.OidPaceEcdhCam)
+	})
+}
+
+// paceCamSkipCause says why a read whose DG14 lists PACE-CAM did not perform it, so that a
+// genuine document gmrtd could not run PACE-CAM on can be told from a clone hiding it. A
+// PACE-CAM that was tried and failed is reported as an attempt instead (see paceCamErr).
+func paceCamSkipCause(session *document.Session) error {
+	switch {
+	case session.PaceErr != nil:
+		return session.PaceErr
+	case session.PaceResult != nil:
+		return fmt.Errorf("PACE used %s", oid.OidDesc(session.PaceResult.Oid))
+	default:
+		// DoPACE returns neither a result nor an error only when EF.CardAccess is absent.
+		return errors.New("EF.CardAccess not found")
+	}
 }
 
 // chipAuthAttempted reports whether AA, CA or PACE-CAM was attempted; each records neither a

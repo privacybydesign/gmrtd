@@ -2,7 +2,9 @@ package iso7816
 
 import (
 	"bytes"
+	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"encoding/binary"
 	"fmt"
 	"log/slog"
@@ -33,8 +35,12 @@ import (
 //Figure 6 shows the transformation of an unprotected response APDU to a protected response APDU in case Data is
 //available. If no Data is available, leave building DO ‘87’ out.
 
+// CLA_MASK is the CLA byte of a secure messaging C-APDU, indicating that the command header
+// is included in the MAC (ICAO Doc 9303 Part 11).
 const CLA_MASK byte = 0x0C
 
+// SecureMessenger protects C-APDUs and unprotects R-APDUs for an NfcSession. SecureMessaging
+// is the implementation.
 type SecureMessenger interface {
 	SSC() []byte
 	SetSSC([]byte) error
@@ -44,6 +50,9 @@ type SecureMessenger interface {
 	Decode([]byte) (*RApdu, error)
 }
 
+// SecureMessaging implements ICAO Doc 9303 Part 11 secure messaging with 3DES (retail MAC)
+// or AES (CMAC) session keys and a send sequence counter (SSC). It is not safe for concurrent
+// use.
 type SecureMessaging struct {
 	alg       cryptoutils.BlockCipherAlg
 	ksEnc     []byte
@@ -56,6 +65,7 @@ type SecureMessaging struct {
 // verify that SecureMessaging conforms to SecureMessenger
 var _ SecureMessenger = (*SecureMessaging)(nil)
 
+// Equal reports whether sm1 and sm2 have the same algorithm, session keys and SSC.
 func (sm1 SecureMessaging) Equal(sm2 SecureMessaging) bool {
 	if (sm1.alg == sm2.alg) &&
 		bytes.Equal(sm1.ksEnc, sm2.ksEnc) &&
@@ -67,15 +77,20 @@ func (sm1 SecureMessaging) Equal(sm2 SecureMessaging) bool {
 	return false
 }
 
+// KsEnc returns a copy of the encryption session key.
 func (sm SecureMessaging) KsEnc() []byte {
 	return bytes.Clone(sm.ksEnc)
 }
 
+// SSC returns a copy of the current send sequence counter.
 func (sm SecureMessaging) SSC() []byte {
 	return bytes.Clone(sm.ssc)
 }
 
-func NewSecureMessaging(alg cryptoutils.BlockCipherAlg, ksEnc []byte, ksMac []byte) (sm *SecureMessaging, err error) {
+// NewSecureMessaging returns secure messaging for alg with the encryption key ksEnc and MAC
+// key ksMac, and an all-zero SSC the length of the cipher's block. It returns an error if
+// either key is invalid for alg.
+func NewSecureMessaging(alg cryptoutils.BlockCipherAlg, ksEnc, ksMac []byte) (sm *SecureMessaging, err error) {
 	sm = new(SecureMessaging)
 
 	sm.alg = alg
@@ -99,6 +114,8 @@ func NewSecureMessaging(alg cryptoutils.BlockCipherAlg, ksEnc []byte, ksMac []by
 	return sm, nil
 }
 
+// SetSSC sets the send sequence counter, e.g. to the value derived during BAC. It returns an
+// error if ssc is not the cipher's block size.
 func (sm *SecureMessaging) SetSSC(ssc []byte) error {
 	if len(ssc) != len(sm.ssc) {
 		return fmt.Errorf("[SetSSC] length mismatch (exp:%d, act:%d)", len(sm.ssc), len(ssc))
@@ -184,8 +201,6 @@ func (sm *SecureMessaging) generateMac(data []byte) (mac []byte, err error) {
 		}
 	}
 
-	//slog.Debug("GenerateMac", "Data", BytesToHex(data), "MAC", BytesToHex(mac))
-
 	return mac, nil
 }
 
@@ -196,9 +211,9 @@ func (sm *SecureMessaging) cryptoPad(data []byte) []byte {
 
 // NB fails if empty data passed in (as doesn't qualify the padding rules)
 func (sm *SecureMessaging) cryptoUnpad(data []byte) ([]byte, error) {
-	data, err := cryptoutils.ISO9797Method2Unpad(data)
+	data, err := cryptoutils.ISO9797Method2UnpadBlock(data, sm.encCipher.BlockSize())
 	if err != nil {
-		return nil, fmt.Errorf("[cryptoUnpad] ISO9797Method2Unpad error: %w", err)
+		return nil, fmt.Errorf("[cryptoUnpad] ISO9797Method2UnpadBlock error: %w", err)
 	}
 
 	return data, nil
@@ -208,22 +223,17 @@ func (sm *SecureMessaging) cryptoUnpad(data []byte) ([]byte, error) {
 // adds the tag (if any) to 'nodes'
 func (sm *SecureMessaging) buildTag85or87(cApdu *CApdu, nodes *tlv.TlvNodes) error {
 	if cApdu.HaveData() {
-		var tag tlv.TlvTag
-		if cApdu.ins%2 == 0 {
-			tag = 0x87
-		} else {
-			tag = 0x85
-		}
-
-		tmpEncryptedValue, err := sm.cbcCrypt(sm.cryptoPad(cApdu.data), true)
+		value, err := sm.cbcCrypt(sm.cryptoPad(cApdu.data), true)
 		if err != nil {
 			return fmt.Errorf("[buildTag85or87] cbcCrypt error: %w", err)
 		}
-
-		value := []byte{0x01}
-		value = append(value, tmpEncryptedValue...)
-
-		nodes.AddNode(tlv.NewTlvSimpleNode(tlv.TlvTag(tag), value))
+		// ICAO 9303 supplement R2-p1_v2_sIV_0033: only DO87 carries a padding indicator.
+		tag := tlv.TlvTag(0x85)
+		if cApdu.ins%2 == 0 {
+			tag = 0x87
+			value = append([]byte{0x01}, value...)
+		}
+		nodes.AddNode(tlv.NewTlvSimpleNode(tag, value))
 	}
 
 	return nil
@@ -275,6 +285,18 @@ func calcSmLe(cApdu *CApdu) int {
 	return smLe
 }
 
+// maxOddReadPlaintext bounds the entire DO53 carried inside encrypted DO85.
+func maxOddReadPlaintext(outerLe int) int {
+	space := outerLe - 4 - 10                       // DO99 status and DO8E MAC
+	space -= 1 + len(tlv.TlvLength(space).Encode()) // DO85 tag and BER length
+	// AES is the larger supported block size. Leave room for the mandatory
+	// padding byte even when the plaintext would fill the last block.
+	return space/aes.BlockSize*aes.BlockSize - 1
+}
+
+// Encode increments the SSC and returns cApdu protected with secure messaging: data
+// encrypted in DO'87' (even INS) or DO'85' (odd INS), Le in DO'97' and the MAC in DO'8E',
+// with CLA 0x0C and Le set to the maximum. It returns an error if cApdu is nil.
 func (sm *SecureMessaging) Encode(cApdu *CApdu) (out *CApdu, err error) {
 	// 9303p11 - page 63 (Message Structure of SM APDUs)
 
@@ -327,32 +349,25 @@ func (sm *SecureMessaging) decodeVerifyMAC(tlv *tlv.TlvNodes) error {
 		return fmt.Errorf("(sm.decodeVerifyMAC) generateMac error: %w", err)
 	}
 
-	if !bytes.Equal(expMAC, actMAC) {
-		slog.Debug("sm.decodeVerifyMAC: MAC mismatch", "Exp", utils.BytesToHex(expMAC), "Act", utils.BytesToHex(actMAC))
-		return fmt.Errorf("(sm.decodeVerifyMAC) MAC mismatch (Exp: %x) (Act: %x)", expMAC, actMAC)
+	if !hmac.Equal(expMAC, actMAC) {
+		return fmt.Errorf("(sm.decodeVerifyMAC) MAC mismatch")
 	}
 
 	return nil
 }
 
-func (sm *SecureMessaging) decodeSmRApduData(encodedData []byte) (out []byte, err error) {
-	tmpBytes := bytes.Clone(encodedData)
-
-	if len(tmpBytes) < 1 {
+func (sm *SecureMessaging) decodeSmRApduData(tag tlv.TlvTag, encodedData []byte) (out []byte, err error) {
+	if len(encodedData) == 0 {
 		return nil, fmt.Errorf("[sm.decodeSmRApduData] encodeData must be >= 1 bytes")
 	}
-
-	// field has a MANDATORY leading 'version' byte that needs to be removed
-
-	// verify that 'version' is 0x01 before removing
-	if tmpBytes[0] != 0x01 {
-		return nil, fmt.Errorf("[sm.decodeSmRApduData] version not set to 0x01")
+	if tag == 0x87 {
+		if encodedData[0] != 0x01 {
+			return nil, fmt.Errorf("[sm.decodeSmRApduData] version not set to 0x01")
+		}
+		encodedData = encodedData[1:]
 	}
 
-	// remove the leading 'version' byte
-	tmpBytes = tmpBytes[1:]
-
-	tmpDecryptedValue, err := sm.cbcCrypt(tmpBytes, false)
+	tmpDecryptedValue, err := sm.cbcCrypt(encodedData, false)
 	if err != nil {
 		return nil, fmt.Errorf("[sm.decodeSmRApduData] cbcCrypt error: %w", err)
 	}
@@ -365,6 +380,10 @@ func (sm *SecureMessaging) decodeSmRApduData(encodedData []byte) (out []byte, er
 	return out, nil
 }
 
+// Decode verifies and unprotects a secure messaging R-APDU, returning the protected status
+// word from DO'99' and the decrypted data, if any. It returns an error if the MAC does not
+// match or the protected and plain status words differ. A response with no data (e.g. a
+// plain error status) is rejected and the SSC increment made by Encode is undone.
 func (sm *SecureMessaging) Decode(rApduBytes []byte) (rApdu *RApdu, err error) {
 	slog.Debug("sm.Decode", "SM(pre)", sm.String())
 
@@ -430,7 +449,7 @@ func (sm *SecureMessaging) Decode(rApduBytes []byte) (rApdu *RApdu, err error) {
 	// decrypt and unpad the data (if applicable)
 	var rapduData []byte
 	if tag85or87.IsValidNode() {
-		rapduData, err = sm.decodeSmRApduData(tag85or87.Value())
+		rapduData, err = sm.decodeSmRApduData(tag85or87.Tag(), tag85or87.Value())
 		if err != nil {
 			return nil, fmt.Errorf("(sm.Decode) error decoding rApduData: %w", err)
 		}
@@ -439,7 +458,7 @@ func (sm *SecureMessaging) Decode(rApduBytes []byte) (rApdu *RApdu, err error) {
 	rApdu = NewRApdu(rApduStatus, rapduData)
 
 	// Not the decrypted data: it holds chip file contents, i.e. the holder's personal data.
-	slog.Debug("sm.Decode", "In", utils.BytesToHex(rApduBytes), "Status", fmt.Sprintf("%04x", rApdu.Status), "DataLen", len(rApdu.Data))
+	slog.Debug("sm.Decode", "Status", fmt.Sprintf("%04x", rApdu.Status), "DataLen", len(rApdu.Data))
 
 	return rApdu, err
 }

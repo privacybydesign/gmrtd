@@ -45,12 +45,19 @@ const chipAuthEvidenceMagic = "gmrtd-chip-auth-evidence"
 const chipAuthEvidenceMinVersion uint = 2 // v1 lacked TermMapPub and TermKaPub
 const chipAuthEvidenceVersion uint = 2
 
+// ChipAuthEvidenceBundle holds the chip authentication evidence decoded by
+// NewChipAuthEvidenceFromCbor. A field is nil when that protocol's evidence was not
+// captured.
 type ChipAuthEvidenceBundle struct {
 	PaceCam    *PaceCamEvidence
 	ChipAuth   *ChipAuthEvidence
 	ActiveAuth *ActiveAuthEvidence
 }
 
+// ChipAuthEvidenceToCbor serialises the session's PACE-CAM, Chip Authentication and
+// Active Authentication evidence to CBOR, in a versioned envelope with a SHA-256
+// checksum. Results without evidence are omitted, and success flags are not included. It
+// returns ErrCBORTooLarge if the result would exceed MaxCBORSize.
 func (session *Session) ChipAuthEvidenceToCbor() ([]byte, error) {
 	var bundle cborChipAuthBundle
 
@@ -102,13 +109,17 @@ func (session *Session) ChipAuthEvidenceToCbor() ([]byte, error) {
 		Payload: payload,
 	}
 
-	return cbor.Marshal(env)
+	return env.encode()
 }
 
+// NewChipAuthEvidenceFromCbor decodes the output of Session.ChipAuthEvidenceToCbor. It
+// returns an error if the envelope is malformed, its magic is not recognised, its version
+// is outside the supported range or the checksum does not match. The evidence is only
+// decoded, not verified.
 func NewChipAuthEvidenceFromCbor(data []byte) (*ChipAuthEvidenceBundle, error) {
 	var env cborEnvelope
-	if err := cbor.Unmarshal(data, &env); err != nil {
-		return nil, fmt.Errorf("[NewChipAuthEvidenceFromCbor] cbor.Unmarshal(envelope) error: %w", err)
+	if err := env.decode(data); err != nil {
+		return nil, fmt.Errorf("[NewChipAuthEvidenceFromCbor] decode envelope: %w", err)
 	}
 
 	if env.Magic != chipAuthEvidenceMagic {

@@ -27,7 +27,7 @@ func ResolveCountry(mrzAlpha3 string) (*CountryInfo, error) {
 
 	country := iso3166.ByAlpha3(mrzAlpha3)
 	if country == nil {
-		return nil, fmt.Errorf("[ResolveCountry] unable to resolve alpha-3 country code (%s)", mrzAlpha3)
+		return nil, fmt.Errorf("[ResolveCountry] unable to resolve alpha-3 country code (%q)", mrzAlpha3)
 	}
 
 	return &CountryInfo{Alpha3: country.Alpha3, Alpha2: country.Alpha2, Name: country.Name}, nil
@@ -149,6 +149,12 @@ type IdentityAttributes struct {
 // state, derived from a DocumentEx's Document + Session data. See DocumentEx.Summary,
 // which computes it fresh on each call rather than storing it as session state.
 type DocumentSummary struct {
+	// DataTrusted reports that Document.Verify and Passive Authentication succeeded: the data
+	// groups present are signed under a trusted CSCA, and every data group gmrtd reads that
+	// EF.SOD lists is present, apart from the images (DG2, DG7). A read can skip those
+	// (reader.Reader.SkipImages), and offline verification cannot tell a skipped image from a
+	// withheld one, so callers that rely on the face image must check that
+	// IdentityAttributes.FaceImages holds it.
 	DataTrusted      bool           `json:"dataTrusted"`
 	ChipAuthenticity ChipAuthStatus `json:"chipAuthenticity"`
 	LdsVersion       string         `json:"ldsVersion,omitempty"`

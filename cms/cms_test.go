@@ -1,13 +1,17 @@
 package cms
 
 import (
+	"bytes"
 	"crypto/elliptic"
 	"encoding/asn1"
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gmrtd/gmrtd/cryptoutils"
 	"github.com/gmrtd/gmrtd/oid"
@@ -53,6 +57,51 @@ func TestCertificateVerifyRsaPssLinkCert(t *testing.T) {
 	parent := parseSingleCert(t, chain[0])
 	if ski := parent.Info().SubjectKeyId; ski != "3A4D8DE8FE2407A702BB9F7A320313098A2D4A8D" {
 		t.Errorf("chain[0] SKI = %s, want Singapore Passport CA 4", ski)
+	}
+}
+
+func TestCertificateSelectsValidParentWithSharedSKI(t *testing.T) {
+	const dir = "master_list/IDN_2010_SERIES_CSCA_CERT/"
+	childDER, err := os.ReadFile(dir + "2020-10_CSCA_LINK.cer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := parseSingleCert(t, childDER)
+	expired, err := os.ReadFile(dir + "2016-01_CSCA_LINK.cer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := id_2010series_2016
+	// Both parents certify the same key. Only the self-signed CA was still valid in 2022.
+	when := time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC)
+	config := NewDefaultCMSConfig()
+	config.ReferenceTime = &when
+	for _, tc := range []struct {
+		name    string
+		parents [][]byte
+	}{
+		{"expired first", [][]byte{expired, valid}},
+		{"expired last", [][]byte{valid, expired}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pool GenericCertPool
+			for _, raw := range tc.parents {
+				if err := pool.Add(raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			aki, err := child.TbsCertificate.Extensions.AuthorityKeyIdentifier()
+			if err != nil || aki == nil || len(pool.BySKI(aki.KeyIdentifier)) != 2 {
+				t.Fatal("fixture must yield two candidate parents")
+			}
+			chain, err := child.VerifyWithConfig(config, &pool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(chain) != 1 || !bytes.Equal(chain[0], valid) {
+				t.Fatal("expected only the valid 2016 CA in the chain")
+			}
+		})
 	}
 }
 
@@ -280,6 +329,47 @@ func TestVerifySignedData(t *testing.T) {
 	}
 }
 
+func TestVerifyEveryCMSSigner(t *testing.T) {
+	// OpenSSL SignedData over one empty master list, with two distinct test signers under one CSCA.
+	encoded, err := os.ReadFile("testdata/two-signers.cms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.ReadFile("testdata/two-signers-root.cer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var trusted GenericCertPool
+	if err := trusted.Add(root); err != nil {
+		t.Fatal(err)
+	}
+	sd, err := ParseSignedData(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signers, err := sd.SignerCertificates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(signers) != 2 || bytes.Equal(signers[0].Raw, signers[1].Raw) {
+		t.Fatal("fixture requires two distinct signers")
+	}
+	chain, err := sd.Verify(&trusted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]byte{signers[0].Raw, root, signers[1].Raw, root}
+	if !reflect.DeepEqual(chain, want) {
+		t.Fatal("expected both signer chains in SignerInfo order")
+	}
+
+	sd.SignerInfos[1].EncryptedDigest[0] ^= 1
+	chain, err = sd.Verify(&trusted)
+	if chain != nil || err == nil || !strings.Contains(err.Error(), "si.Verify(idx:1)") || !strings.Contains(err.Error(), "VerifySignature error") {
+		t.Fatalf("expected no chain and a signature error for signer 1, got %d certificates, %v", len(chain), err)
+	}
+}
+
 func TestRsaPubKeyZeroExponentError(t *testing.T) {
 	var spkBytes []byte = utils.HexToBytes("30090204075bcd15020100")
 	var spki SubjectPublicKeyInfo = SubjectPublicKeyInfo{
@@ -290,6 +380,36 @@ func TestRsaPubKeyZeroExponentError(t *testing.T) {
 	_, err := spki.RsaPubKey()
 	if err == nil {
 		t.Fatalf("Error expected")
+	}
+}
+
+func TestRsaPubKeySizeLimits(t *testing.T) {
+	largestModulus := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), maxRsaModulusBits), big.NewInt(1))
+	tests := []struct {
+		name    string
+		n, e    *big.Int
+		wantErr bool
+	}{
+		{"largest modulus", largestModulus, big.NewInt(65537), false},
+		{"modulus too large", new(big.Int).Lsh(big.NewInt(1), maxRsaModulusBits), big.NewInt(65537), true},
+		{"largest exponent", largestModulus, big.NewInt(maxRsaPublicExponent), false},
+		// On 32-bit platforms this exponent does not fit an int, so it fails to decode instead.
+		{"exponent too large", largestModulus, big.NewInt(maxRsaPublicExponent + 2), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			der, err := asn1.Marshal(struct{ N, E *big.Int }{tt.n, tt.e})
+			if err != nil {
+				t.Fatal(err)
+			}
+			spki := SubjectPublicKeyInfo{
+				Algorithm:        AlgorithmIdentifier{Algorithm: oid.OidRsaEncryption},
+				SubjectPublicKey: asn1.BitString{BitLength: len(der) * 8, Bytes: der},
+			}
+			if _, err := spki.RsaPubKey(); (err != nil) != tt.wantErr {
+				t.Errorf("RsaPubKey error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
 	}
 }
 
@@ -461,9 +581,34 @@ func TestSubjectPublicKeyInfoKeyTypeHandling(t *testing.T) {
 				t.Fatalf("EcPubKeyForCurve(P256) error = %v, expectErr %v", err, tt.expectEcPubKeyErr)
 			}
 
-			_, _, err = spki.EcCurveAndPubKey(true)
+			oldCurve, oldPubKey, err := spki.EcCurveAndPubKey(true)
 			if (err != nil) != tt.expectEcCurvePubErr {
 				t.Fatalf("EcCurveAndPubKey() error = %v, expectErr %v", err, tt.expectEcCurvePubErr)
+			}
+
+			// the functions that replace the deprecated ones above must agree with them
+			curve, err := spki.Curve()
+			if (err != nil) != tt.expectEcCurveErr {
+				t.Fatalf("Curve() error = %v, expectErr %v", err, tt.expectEcCurveErr)
+			}
+
+			_, err = spki.EcPubKeyOnCurve(cryptoutils.CurveFromElliptic(tt.ecCurve))
+			if (err != nil) != tt.expectEcPubKeyErr {
+				t.Fatalf("EcPubKeyOnCurve() error = %v, expectErr %v", err, tt.expectEcPubKeyErr)
+			}
+
+			keyCurve, pubKey, err := spki.EcPubKey(true)
+			if (err != nil) != tt.expectEcCurvePubErr {
+				t.Fatalf("EcPubKey() error = %v, expectErr %v", err, tt.expectEcCurvePubErr)
+			}
+			if err != nil {
+				return
+			}
+			if curve != keyCurve || keyCurve.Elliptic() != *oldCurve || keyCurve.Elliptic() != tt.ecCurve {
+				t.Errorf("Curve() = %v, EcPubKey() curve = %v, want the curve of EcCurveAndPubKey()", curve, keyCurve)
+			}
+			if !pubKey.Equal(*oldPubKey) {
+				t.Errorf("EcPubKey() = %v, EcCurveAndPubKey() = %v", pubKey, oldPubKey)
 			}
 		})
 	}

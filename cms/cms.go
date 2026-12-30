@@ -20,6 +20,7 @@ package cms
 
 import (
 	"bytes"
+	"context"
 	"crypto/elliptic"
 	"encoding/asn1"
 	"encoding/json"
@@ -35,7 +36,6 @@ import (
 	"github.com/gmrtd/gmrtd/oid"
 	"github.com/gmrtd/gmrtd/tlv"
 	"github.com/gmrtd/gmrtd/utils"
-	"github.com/osanderson/brainpool"
 )
 
 // Interfaces for testability
@@ -43,10 +43,16 @@ type CryptoHasher interface {
 	CryptoHashByOid(oid asn1.ObjectIdentifier, data []byte) ([]byte, error)
 }
 
+// Asn1Parser decodes DER data into v. If allowExtraData is false, trailing bytes after the
+// first ASN.1 value are an error. It exists so tests can substitute a parser via CMSConfig.
 type Asn1Parser interface {
 	ParseAsn1(data []byte, allowExtraData bool, v interface{}) error
 }
 
+// CurveLookup supplies the elliptic curves recognised when resolving EC public keys:
+// GetNamedCurves maps curve OIDs to curves, and GetLookupCurves lists the curves matched
+// against explicitly specified domain parameters. A curve from GetLookupCurves that is not
+// one of cryptoutils.Curves is ignored.
 type CurveLookup interface {
 	GetNamedCurves() []EcNamedCurve
 	GetLookupCurves() []elliptic.Curve
@@ -57,14 +63,19 @@ type DefaultCryptoHasher struct{}
 
 var _ CryptoHasher = DefaultCryptoHasher{}
 
+// CryptoHashByOid hashes data with the digest algorithm identified by oid, using
+// cryptoutils.CryptoHashByOid.
 func (d DefaultCryptoHasher) CryptoHashByOid(oid asn1.ObjectIdentifier, data []byte) ([]byte, error) {
 	return cryptoutils.CryptoHashByOid(oid, data)
 }
 
+// DefaultAsn1Parser is the Asn1Parser used by NewDefaultCMSConfig, based on encoding/asn1.
 type DefaultAsn1Parser struct{}
 
 var _ Asn1Parser = DefaultAsn1Parser{}
 
+// ParseAsn1 unmarshals data into v with asn1.Unmarshal, returning an error if decoding fails
+// or if allowExtraData is false and bytes remain after the first value.
 func (d DefaultAsn1Parser) ParseAsn1(data []byte, allowExtraData bool, v interface{}) error {
 	rest, err := asn1.Unmarshal(data, v)
 	if err != nil {
@@ -78,41 +89,39 @@ func (d DefaultAsn1Parser) ParseAsn1(data []byte, allowExtraData bool, v interfa
 	return nil
 }
 
+// DefaultCurveLookup is the CurveLookup used by NewDefaultCMSConfig, covering the NIST
+// P-192 to P-521 and Brainpool r1 curves.
 type DefaultCurveLookup struct{}
 
 var _ CurveLookup = DefaultCurveLookup{}
 
+// GetNamedCurves returns the supported named curves: NIST P-192, P-224, P-256, P-384 and
+// P-521, and Brainpool P192r1 to P512r1.
 func (d DefaultCurveLookup) GetNamedCurves() []EcNamedCurve {
 	return []EcNamedCurve{
-		{oid: oid.OidPrime192v1, curve: cryptoutils.EllipticP192()},
-		{oid: oid.OidSecp224r1, curve: elliptic.P224()},
-		{oid: oid.OidPrime256v1, curve: elliptic.P256()},
-		{oid: oid.OidSecp384r1, curve: elliptic.P384()},
-		{oid: oid.OidSecp521r1, curve: elliptic.P521()},
-		{oid: oid.OidBrainpoolP192r1, curve: brainpool.P192r1()},
-		{oid: oid.OidBrainpoolP224r1, curve: brainpool.P224r1()},
-		{oid: oid.OidBrainpoolP256r1, curve: brainpool.P256r1()},
-		{oid: oid.OidBrainpoolP320r1, curve: brainpool.P320r1()},
-		{oid: oid.OidBrainpoolP384r1, curve: brainpool.P384r1()},
-		{oid: oid.OidBrainpoolP512r1, curve: brainpool.P512r1()},
+		{oid: oid.OidPrime192v1, curve: cryptoutils.P192()},
+		{oid: oid.OidSecp224r1, curve: cryptoutils.P224()},
+		{oid: oid.OidPrime256v1, curve: cryptoutils.P256()},
+		{oid: oid.OidSecp384r1, curve: cryptoutils.P384()},
+		{oid: oid.OidSecp521r1, curve: cryptoutils.P521()},
+		{oid: oid.OidBrainpoolP192r1, curve: cryptoutils.BrainpoolP192r1()},
+		{oid: oid.OidBrainpoolP224r1, curve: cryptoutils.BrainpoolP224r1()},
+		{oid: oid.OidBrainpoolP256r1, curve: cryptoutils.BrainpoolP256r1()},
+		{oid: oid.OidBrainpoolP320r1, curve: cryptoutils.BrainpoolP320r1()},
+		{oid: oid.OidBrainpoolP384r1, curve: cryptoutils.BrainpoolP384r1()},
+		{oid: oid.OidBrainpoolP512r1, curve: cryptoutils.BrainpoolP512r1()},
 	}
 }
 
+// GetLookupCurves returns the curves matched against explicitly specified EC domain
+// parameters: the named curves plus Brainpool P160r1.
 func (d DefaultCurveLookup) GetLookupCurves() []elliptic.Curve {
-	return []elliptic.Curve{
-		cryptoutils.EllipticP192(),
-		elliptic.P224(),
-		elliptic.P256(),
-		elliptic.P384(),
-		elliptic.P521(),
-		brainpool.P160r1(),
-		brainpool.P192r1(),
-		brainpool.P224r1(),
-		brainpool.P256r1(),
-		brainpool.P320r1(),
-		brainpool.P384r1(),
-		brainpool.P512r1(),
+	curves := cryptoutils.Curves()
+	out := make([]elliptic.Curve, len(curves))
+	for i, curve := range curves {
+		out[i] = curve.Elliptic()
 	}
+	return out
 }
 
 // CMSConfig holds configurable dependencies for CMS operations
@@ -122,6 +131,11 @@ type CMSConfig struct {
 	CurveLookup   CurveLookup
 	SigAlgMap     map[string]asn1.ObjectIdentifier
 	ReferenceTime *time.Time
+	// RequireDocumentSigner applies the Document Signer EKU restriction (no extended key
+	// usage) whatever the content type, including generic CMS id-data as some EF.SOD files
+	// use. Without it the restriction applies only to the LDS Security Object and
+	// CardSecurity content types. PassiveAuth always sets it.
+	RequireDocumentSigner bool
 }
 
 // NewDefaultCMSConfig creates a config with default implementations
@@ -147,11 +161,14 @@ func NewDefaultCMSConfig() *CMSConfig {
 
 // TODO - review and ensure that instances of asn1.ObjectIdentifier have MarshalJSON to string notation
 
+// SubjectPublicKeyInfo is the X.509 SubjectPublicKeyInfo structure (RFC 5280 §4.1): the
+// public key algorithm and the encoded public key.
 type SubjectPublicKeyInfo struct {
 	Algorithm        AlgorithmIdentifier
 	SubjectPublicKey asn1.BitString
 }
 
+// MarshalJSON encodes the algorithm and the raw public key bytes.
 func (spk SubjectPublicKeyInfo) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Algorithm        AlgorithmIdentifier `json:"algorithm,omitempty"`
@@ -162,11 +179,14 @@ func (spk SubjectPublicKeyInfo) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// AlgorithmIdentifier is the ASN.1 AlgorithmIdentifier structure (RFC 5280 §4.1.1.2): an
+// algorithm OID and its optional, still-encoded parameters.
 type AlgorithmIdentifier struct {
 	Algorithm  asn1.ObjectIdentifier
 	Parameters asn1.RawValue `asn1:"optional"`
 }
 
+// MarshalJSON encodes the algorithm OID in dotted notation and the raw DER parameters.
 func (ai AlgorithmIdentifier) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Algorithm  string `json:"algorithm,omitempty"`
@@ -177,11 +197,14 @@ func (ai AlgorithmIdentifier) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// ContentInfo is the outer CMS ContentInfo structure (RFC 5652 §3): a content type OID and
+// the still-encoded content.
 type ContentInfo struct {
 	Type    asn1.ObjectIdentifier
 	Content asn1.RawValue `asn1:"explicit,tag:0"`
 }
 
+// MarshalJSON encodes the content type OID in dotted notation and the raw DER content.
 func (ci ContentInfo) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Type    string `json:"type,omitempty"`
@@ -192,6 +215,9 @@ func (ci ContentInfo) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// SignedData is the CMS SignedData structure (RFC 5652 §5.1), as used by EF.SOD,
+// EF.CardSecurity and CSCA master lists. Certificates holds the embedded certificates
+// still DER-encoded; CRLs are parsed but not used.
 type SignedData struct {
 	Raw              asn1.RawContent       `json:"raw"`
 	Version          int                   `json:"version"`
@@ -204,6 +230,9 @@ type SignedData struct {
 
 // TODO - MarshalJSON
 
+// SignerInfo is the CMS SignerInfo structure (RFC 5652 §5.3). Sid is kept encoded and may be
+// either an issuerAndSerialNumber or a [0] subjectKeyIdentifier. The field names follow the
+// older PKCS #7 terms (AuthenticatedAttributes for signedAttrs, EncryptedDigest for signature).
 type SignerInfo struct {
 	Raw                       asn1.RawContent     `json:"raw"`
 	Version                   int                 `asn1:"default:1" json:"version"`
@@ -227,12 +256,15 @@ type IssuerAndSerial struct {
 }
 */
 
+// Attribute is a CMS Attribute (RFC 5652 §5.3), also used for the attribute type and value
+// pairs in an X.509 Name. Values is kept encoded and Raw is the full DER encoding.
 type Attribute struct {
 	Raw    asn1.RawContent
 	Type   asn1.ObjectIdentifier
 	Values asn1.RawValue
 }
 
+// MarshalJSON encodes the attribute type OID in dotted notation and the raw DER values.
 func (a Attribute) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Type   string `json:"type,omitempty"`
@@ -243,6 +275,8 @@ func (a Attribute) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// AttributeList is a list of attributes, such as the signed or unsigned attributes of a
+// SignerInfo.
 type AttributeList []Attribute
 
 // returns: nil if no matching attribute found
@@ -278,12 +312,15 @@ func (attributes AttributeList) SetOfAsnBytes() []byte {
 	return tlv.NewTlvSimpleNode(0x31, attributeBytes).Encode()
 }
 
+// EncapContentInfo is the CMS EncapsulatedContentInfo structure (RFC 5652 §5.2): the
+// content type OID and the signed content (e.g. an LDSSecurityObject or SecurityInfos).
 type EncapContentInfo struct {
 	Raw          asn1.RawContent
 	EContentType asn1.ObjectIdentifier
 	EContent     []byte `asn1:"explicit,tag:0"` // e.g. LDSSecurityObject / SecurityInfos
 }
 
+// MarshalJSON encodes the content type OID in dotted notation and the content bytes.
 func (eci EncapContentInfo) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		EContentType string `json:"eContentType,omitempty"`
@@ -294,6 +331,9 @@ func (eci EncapContentInfo) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// ParseSignedData parses data, which is untrusted, as a DER ContentInfo containing CMS
+// SignedData. It returns an error if the content type is not id-signedData or if any bytes
+// follow the structure. It only parses; use SignedData.Verify to check signatures.
 func ParseSignedData(data []byte) (*SignedData, error) {
 	var err error
 	var contentInfo ContentInfo
@@ -318,6 +358,9 @@ func ParseSignedData(data []byte) (*SignedData, error) {
 	return &signedData, nil
 }
 
+// ParseCertificates parses data as zero or more concatenated DER X.509 certificates. Empty
+// input gives an empty slice, and any parse error fails the whole call. Certificates are
+// only parsed, not verified.
 func ParseCertificates(data []byte) (certs []Certificate, err error) {
 	certs = []Certificate{}
 
@@ -339,6 +382,7 @@ func ParseCertificates(data []byte) (certs []Certificate, err error) {
 	return certs, nil
 }
 
+// Certificate is a parsed X.509 certificate (RFC 5280 §4.1). Raw is the full DER encoding.
 type Certificate struct {
 	Raw                asn1.RawContent     `json:"raw"`
 	TbsCertificate     TBSCertificate      `json:"tbsCertificate"`
@@ -346,14 +390,19 @@ type Certificate struct {
 	SignatureValue     asn1.BitString      `json:"signatureValue"`
 }
 
+// Extensions is the list of extensions in a TBSCertificate.
 type Extensions []Extension
 
+// AuthorityKeyIdentifier is the X.509 authorityKeyIdentifier extension (RFC 5280 §4.2.1.1).
+// Only KeyIdentifier is used when looking up a certificate's issuer.
 type AuthorityKeyIdentifier struct {
 	KeyIdentifier             []byte          `asn1:"optional,implicit,tag:0" json:"keyIdentifier"`
 	AuthorityCertIssuer       asn1.RawContent `asn1:"optional,implicit,tag:1" json:"authorityCertIssuer"`
 	AuthorityCertSerialNumber asn1.RawContent `asn1:"optional,implicit,tag:2" json:"authorityCertSerialNumber"`
 }
 
+// MarshalJSON encodes the key identifier and the raw issuer and serial number fields,
+// omitting any that are empty.
 func (aki AuthorityKeyIdentifier) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		KeyIdentifier             []byte `json:"keyIdentifier,omitempty"`
@@ -366,6 +415,8 @@ func (aki AuthorityKeyIdentifier) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// SubjectKeyIdentifier is the value of the X.509 subjectKeyIdentifier extension
+// (RFC 5280 §4.2.1.2).
 type SubjectKeyIdentifier []byte
 
 // AuthorityKeyIdentifier locates and parses the Authority Key Identifier (AKI)
@@ -577,9 +628,15 @@ func (extensions Extensions) UnrecognizedCriticalExtensions() []Extension {
 	return unrecognized
 }
 
+// RDNSequence is an X.509 Name (RFC 5280 §4.1.2.4): a sequence of relative distinguished
+// names, each a set of attribute type and value pairs.
 type RDNSequence []RelativeDistinguishedNameSET
+
+// RelativeDistinguishedNameSET is one relative distinguished name within an RDNSequence.
 type RelativeDistinguishedNameSET AttributeList
 
+// ParseRDNSequence parses rdnSeq as a DER-encoded X.509 Name, returning an error if
+// decoding fails or bytes remain after it.
 func ParseRDNSequence(rdnSeq []byte) (*RDNSequence, error) {
 	var out RDNSequence
 
@@ -591,6 +648,8 @@ func ParseRDNSequence(rdnSeq []byte) (*RDNSequence, error) {
 	return &out, nil
 }
 
+// ByOID returns a copy of the content bytes of the first attribute value of type oid, or an
+// empty (non-nil) slice if there is none. The value's string type is not checked.
 func (rdnSet RDNSequence) ByOID(oid asn1.ObjectIdentifier) []byte {
 	for _, set := range rdnSet {
 		for _, atv := range set {
@@ -605,6 +664,8 @@ func (rdnSet RDNSequence) ByOID(oid asn1.ObjectIdentifier) []byte {
 
 // Equal compares two RDNSequences as unordered sets of (OID, Value) pairs,
 // handling the real-world case where issuers encode RDN attributes in different orderings.
+// Each attribute is normalised once and counted in a map, so names with many attributes
+// cost linear rather than quadratic time.
 func (rdnSeq RDNSequence) Equal(other RDNSequence) bool {
 	aAttrs := rdnSeq.Flatten()
 	bAttrs := other.Flatten()
@@ -613,39 +674,31 @@ func (rdnSeq RDNSequence) Equal(other RDNSequence) bool {
 		return false
 	}
 
-	matched := make([]bool, len(bAttrs))
+	unmatched := make(map[string]int, len(aAttrs))
 	for _, aa := range aAttrs {
-		found := false
-		for j, ba := range bAttrs {
-			if matched[j] {
-				continue
-			}
-			if aa.Type.Equal(ba.Type) && attributeValuesEqual(aa.Values, ba.Values) {
-				matched[j] = true
-				found = true
-				break
-			}
-		}
-		if !found {
+		unmatched[attributeMatchKey(aa)]++
+	}
+	for _, ba := range bAttrs {
+		key := attributeMatchKey(ba)
+		if unmatched[key] == 0 {
 			return false
 		}
+		unmatched[key]--
 	}
 	return true
 }
 
-// attributeValuesEqual compares two RDN AttributeValues. It first tries an exact
-// byte match (the common case), then falls back to a normalized string comparison
-// so that the same Distinguished Name still matches when the SignerInfo issuer and
-// the embedded certificate issuer encode a value with a different DER string type
-// (e.g. PrintableString vs UTF8String), letter case, or insignificant whitespace.
-func attributeValuesEqual(a, b asn1.RawValue) bool {
-	if bytes.Equal(a.FullBytes, b.FullBytes) {
-		return true
+// attributeMatchKey returns a key that two RDN attributes share when they have the same
+// type and the same value. String values are compared by their normalized text, so the
+// same Distinguished Name still matches when the SignerInfo issuer and the embedded
+// certificate issuer encode a value with a different DER string type (e.g.
+// PrintableString vs UTF8String), letter case, or insignificant whitespace. Other values
+// are compared by their encoding.
+func attributeMatchKey(attr Attribute) string {
+	if normalized, ok := normalizedDirectoryString(attr.Values); ok {
+		return attr.Type.String() + "\x00s" + normalized
 	}
-
-	na, okA := normalizedDirectoryString(a)
-	nb, okB := normalizedDirectoryString(b)
-	return okA && okB && na == nb
+	return attr.Type.String() + "\x00r" + string(attr.Values.FullBytes)
 }
 
 // normalizedDirectoryString decodes a DirectoryString-style AttributeValue and
@@ -742,14 +795,19 @@ func rdnEscapeValue(s string) string {
 	return b.String()
 }
 
+// IssuerRDN parses the certificate's issuer Name.
 func (cert TBSCertificate) IssuerRDN() (*RDNSequence, error) {
 	return ParseRDNSequence(cert.Issuer.FullBytes)
 }
 
+// SubjectRDN parses the certificate's subject Name.
 func (cert TBSCertificate) SubjectRDN() (*RDNSequence, error) {
 	return ParseRDNSequence(cert.Subject.FullBytes)
 }
 
+// TBSCertificate is the signed portion of an X.509 certificate (RFC 5280 §4.1). Raw is the
+// DER encoding the issuer's signature covers; Issuer, Subject and SubjectPublicKeyInfo
+// are kept encoded.
 type TBSCertificate struct {
 	Raw                  asn1.RawContent     `json:"raw"`
 	Version              int                 `asn1:"explicit,default:1,tag:0" json:"version"`
@@ -764,11 +822,14 @@ type TBSCertificate struct {
 	Extensions           Extensions          `asn1:"explicit,optional,tag:3" json:"extensions"`
 }
 
+// Validity is the X.509 validity period (RFC 5280 §4.1.2.5), with each time kept encoded
+// as a UTCTime or GeneralizedTime.
 type Validity struct {
 	NotBefore asn1.RawValue `json:"notBefore"`
 	NotAfter  asn1.RawValue `json:"notAfter"`
 }
 
+// MarshalJSON encodes notBefore and notAfter as their raw time strings, without parsing them.
 func (v Validity) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		NotBefore string `json:"notBefore,omitempty"`
@@ -779,6 +840,7 @@ func (v Validity) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// Parse decodes the notBefore and notAfter times, returning an error if either is malformed.
 func (v Validity) Parse() (notBefore time.Time, notAfter time.Time, err error) {
 	_, err = asn1.Unmarshal(v.NotBefore.FullBytes, &notBefore)
 	if err != nil {
@@ -812,6 +874,8 @@ func checkValidityPeriod(validity Validity, refTime *time.Time) error {
 	return nil
 }
 
+// Extension is a single X.509 certificate extension (RFC 5280 §4.1). ExtnValue holds the
+// OCTET STRING whose content is the DER-encoded extension value.
 type Extension struct {
 	Raw       asn1.RawContent       `json:"raw"`
 	ObjectId  asn1.ObjectIdentifier `json:"objectId"`
@@ -819,6 +883,8 @@ type Extension struct {
 	ExtnValue asn1.RawValue         `json:"extnValue"`
 }
 
+// MarshalJSON encodes the extension OID in dotted notation, the critical flag and the raw
+// DER extension value.
 func (e Extension) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		ObjectId  string `json:"objectId,omitempty"`
@@ -891,10 +957,29 @@ RFC 5280            PKIX Certificate and CRL Profile            May 2008
 			}
 */
 
+// VerifyWithConfig verifies si against sd. It requires signed attributes, checks the
+// content-type attribute and that the message digest matches sd's content, selects the
+// signer's certificate from those embedded in sd, checks its extensions and validity
+// period, verifies the signature with its public key, and then verifies that certificate
+// against trustedCerts with Certificate.VerifyWithConfig. It returns the DER encodings of
+// the signer certificate followed by its trusted issuer.
+//
+// An explicit ReferenceTime applies to the signer's certificate chain. Otherwise the
+// signer's signing-time attribute supplies the reference time for this call. Validity
+// checks are skipped if neither supplies a time.
 func (si *SignerInfo) VerifyWithConfig(config *CMSConfig, sd *SignedData, trustedCerts CertPool) (certChain [][]byte, err error) {
+	sdCerts, err := sd.embeddedCertificates()
+	if err != nil {
+		return nil, fmt.Errorf("[Verify] %w", err)
+	}
+	return si.verifyWithCertificates(config, sd, sdCerts, trustedCerts)
+}
+
+// verifyWithCertificates is VerifyWithConfig with sd's embedded certificates already parsed.
+func (si *SignerInfo) verifyWithCertificates(config *CMSConfig, sd *SignedData, sdCerts *GenericCertPool, trustedCerts CertPool) (certChain [][]byte, err error) {
 	var dataToHash []byte
-	var digestAlg *asn1.ObjectIdentifier
-	var signatureAlg *asn1.ObjectIdentifier
+	var digestAlg *AlgorithmIdentifier
+	var signatureAlg *AlgorithmIdentifier
 	var signature []byte
 
 	/*
@@ -913,40 +998,43 @@ func (si *SignerInfo) VerifyWithConfig(config *CMSConfig, sd *SignedData, truste
 		return nil, fmt.Errorf("[Verify] prepareVerificationData error: %w", err)
 	}
 
-	// extract signing-time as the reference time for certificate validity checks
-	// (only if not already set externally via config)
-	if config.ReferenceTime == nil {
-		config.ReferenceTime = si.resolveSigningTime()
+	signerConfig := *config
+	if signerConfig.ReferenceTime == nil {
+		signerConfig.ReferenceTime = si.resolveSigningTime()
 	}
 
 	var digest []byte
-	digest, err = config.Hasher.CryptoHashByOid(*digestAlg, dataToHash)
+	digest, err = signerConfig.Hasher.CryptoHashByOid(digestAlg.Algorithm, dataToHash)
 	if err != nil {
 		return nil, fmt.Errorf("[Verify] CryptoHashByOid error: %w", err)
 	}
 
-	slog.Debug("Verify", "digestAlg", digestAlg.String(), "digest", utils.BytesToHex(digest))
+	slog.Debug("Verify", "digestAlg", digestAlg.Algorithm.String(), "digest", utils.BytesToHex(digest))
 
-	cert, err := si.selectCertificate(sd)
+	cert, err := si.selectCertificate(sdCerts)
 	if err != nil {
 		return nil, fmt.Errorf("[Verify] selectCertificate error: %w", err)
 	}
 
-	// DS cert must satisfy RFC-5280/ICAO-9303 extension requirements (critical
-	// extensions recognized, keyUsage present with digitalSignature, EKU well-formed)
-	if err := validateDSCertExtensions(cert); err != nil {
-		return nil, fmt.Errorf("[Verify] DS cert %w", err)
+	// The signer is a Document Signer for an EF.SOD or EF.CardSecurity, or a Master List
+	// Signer for a CSCA master list, so errors name the signer cert rather than assume a DS.
+	if err := validateSignerCertExtensions(cert, sd.Content.EContentType, signerConfig.RequireDocumentSigner); err != nil {
+		return nil, fmt.Errorf("[Verify] signer cert %w", err)
 	}
 
-	// enforce DS cert validity period against reference time (ICAO 9303 Part 11 §5.1)
-	if err := checkValidityPeriod(cert.TbsCertificate.Validity, config.ReferenceTime); err != nil {
-		return nil, fmt.Errorf("[Verify] DS cert %w", err)
+	// enforce signer cert validity period against reference time (ICAO 9303 Part 11 §5.1)
+	if err := checkValidityPeriod(cert.TbsCertificate.Validity, signerConfig.ReferenceTime); err != nil {
+		return nil, fmt.Errorf("[Verify] signer cert %w", err)
 	}
 
 	/*
 	* Verify the SignedInfo signature (against the PublicKey in the Certificate)
 	 */
-	err = VerifySignature(cert.TbsCertificate.SubjectPublicKeyInfo.FullBytes, *digestAlg, digest, *signatureAlg, signature)
+	verifier, err := signatureAlg.signatureVerifier(config, digestAlg)
+	if err != nil {
+		return nil, fmt.Errorf("[Verify] signature algorithm: %w", err)
+	}
+	err = verifier.verify(cert.TbsCertificate.SubjectPublicKeyInfo.FullBytes, digest, signature)
 	if err != nil {
 		return nil, fmt.Errorf("[Verify] VerifySignature error: %w", err)
 	}
@@ -959,7 +1047,7 @@ func (si *SignerInfo) VerifyWithConfig(config *CMSConfig, sd *SignedData, truste
 	* so far we've just verified the signedData and enveloped-data we haven't actually verified that the certificate is signed by someone we trust
 	 */
 	{
-		tmpCertChain, err := cert.VerifyWithConfig(config, trustedCerts)
+		tmpCertChain, err := cert.VerifyWithConfig(&signerConfig, trustedCerts)
 		if err != nil {
 			return nil, fmt.Errorf("[Verify] cert.Verify error: %w", err)
 		}
@@ -990,16 +1078,18 @@ func (si *SignerInfo) resolveSigningTime() *time.Time {
 	return &st
 }
 
-// validateDSCertExtensions enforces RFC-5280/ICAO-9303 extension requirements on the
-// document signer certificate: no unrecognized critical extensions, keyUsage present
-// with digitalSignature, and a well-formed EKU (if present).
-func validateDSCertExtensions(cert *Certificate) error {
-	// reject DS cert with unrecognized critical extensions (RFC 5280 4.2)
+// validateSignerCertExtensions enforces the RFC 5280 and ICAO Doc 9303 Part 12 extension
+// requirements on the certificate that signed a SignedData: no unrecognised critical
+// extensions, keyUsage present with digitalSignature, and a well-formed extended key usage
+// if present. Document Signer certificates must omit EKU. CSCA master-list signers
+// must explicitly include the master-list signing purpose.
+func validateSignerCertExtensions(cert *Certificate, contentType asn1.ObjectIdentifier, requireDocumentSigner bool) error {
+	// reject a signer cert with unrecognized critical extensions (RFC 5280 4.2)
 	if unrecognized := cert.TbsCertificate.Extensions.UnrecognizedCriticalExtensions(); len(unrecognized) > 0 {
 		return fmt.Errorf("has unrecognized critical extension: %v", unrecognized[0].ObjectId)
 	}
 
-	// DS cert must have keyUsage with digitalSignature (ICAO 9303 Part 12)
+	// the signer cert must have keyUsage with digitalSignature (ICAO 9303 Part 12)
 	ku, kuErr := cert.TbsCertificate.Extensions.KeyUsage()
 	if kuErr != nil {
 		return fmt.Errorf("KeyUsage parse error: %w", kuErr)
@@ -1011,20 +1101,29 @@ func validateDSCertExtensions(cert *Certificate) error {
 		return fmt.Errorf("missing digitalSignature keyUsage")
 	}
 
-	// validate EKU if present (parse to confirm well-formed)
-	if _, ekuErr := cert.TbsCertificate.Extensions.ExtKeyUsage(); ekuErr != nil {
+	eku, ekuErr := cert.TbsCertificate.Extensions.ExtKeyUsage()
+	if ekuErr != nil {
 		return fmt.Errorf("ExtKeyUsage parse error: %w", ekuErr)
+	}
+	// ICAO Doc 9303 Part 12, Table 6 prohibits EKU on Document Signer certificates.
+	if eku != nil && (requireDocumentSigner || oid.IsLdsSecurityObject(contentType) || contentType.Equal(oid.OidSecurityObject)) {
+		return fmt.Errorf("extended key usage is prohibited for a Document Signer")
+	}
+	// ICAO Doc 9303 Part 12 §7.1.1.3 requires an explicit master-list signing purpose.
+	if contentType.Equal(oid.OidCscaMasterList) && !eku.HasOID(oid.OidCscaMasterListSigningKey) {
+		return fmt.Errorf("missing master-list signing extended key usage (%s)", oid.OidCscaMasterListSigningKey)
 	}
 
 	return nil
 }
 
+// Verify is VerifyWithConfig with NewDefaultCMSConfig.
 func (si *SignerInfo) Verify(sd *SignedData, trustedCerts CertPool) (certChain [][]byte, err error) {
 	return si.VerifyWithConfig(NewDefaultCMSConfig(), sd, trustedCerts)
 }
 
 // prepareVerificationData extracts and validates authenticated attributes
-func (si *SignerInfo) prepareVerificationData(config *CMSConfig, sd *SignedData) (dataToHash []byte, digestAlg, signatureAlg *asn1.ObjectIdentifier, signature []byte, err error) {
+func (si *SignerInfo) prepareVerificationData(config *CMSConfig, sd *SignedData) (dataToHash []byte, digestAlg, signatureAlg *AlgorithmIdentifier, signature []byte, err error) {
 	if len(si.AuthenticatedAttributes) < 1 {
 		return nil, nil, nil, nil, fmt.Errorf("[prepareVerificationData] SignedInfo without AuthenticatedAttributes is NOT supported")
 	}
@@ -1075,21 +1174,25 @@ func (si *SignerInfo) prepareVerificationData(config *CMSConfig, sd *SignedData)
 	}
 
 	dataToHash = si.AuthenticatedAttributes.SetOfAsnBytes()
-	digestAlg = &(si.DigestAlgorithm.Algorithm)
-	signatureAlg = &(si.DigestEncryptionAlgorithm.Algorithm)
+	digestAlg = &si.DigestAlgorithm
+	signatureAlg = &si.DigestEncryptionAlgorithm
 	signature = si.EncryptedDigest
 
 	return dataToHash, digestAlg, signatureAlg, signature, nil
 }
 
-// selectCertificate finds the appropriate certificate from the signed data by matching the SignerIdentifier (SID).
 // SignerCertificates returns the embedded certificate selected by each SignerInfo, in
 // SignerInfo order, without verifying it. It lets callers show who claims to have signed the
 // data even when verification fails, so the result must be treated as unverified.
 func (sd *SignedData) SignerCertificates() ([]Certificate, error) {
+	sdCerts, err := sd.embeddedCertificates()
+	if err != nil {
+		return nil, fmt.Errorf("[SignerCertificates] %w", err)
+	}
+
 	certs := make([]Certificate, 0, len(sd.SignerInfos))
 	for i := range sd.SignerInfos {
-		cert, err := sd.SignerInfos[i].selectCertificate(sd)
+		cert, err := sd.SignerInfos[i].selectCertificate(sdCerts)
 		if err != nil {
 			return nil, fmt.Errorf("[SignerCertificates] SignerInfo(idx:%d): %w", i, err)
 		}
@@ -1098,17 +1201,26 @@ func (sd *SignedData) SignerCertificates() ([]Certificate, error) {
 	return certs, nil
 }
 
-func (si *SignerInfo) selectCertificate(sd *SignedData) (*Certificate, error) {
-	var sdCerts *GenericCertPool = &GenericCertPool{}
-
-	err := sdCerts.Add(sd.Certificates.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("[selectCertificate] CertPool.Add error: %w", err)
+// embeddedCertificates parses the certificates embedded in sd. Callers that go through
+// several SignerInfos parse them once and share the pool, since parsing them for each
+// SignerInfo makes a file with many SignerInfos and certificates cost time quadratic in
+// its size.
+func (sd *SignedData) embeddedCertificates() (*GenericCertPool, error) {
+	sdCerts := &GenericCertPool{}
+	if err := sdCerts.Add(sd.Certificates.Bytes); err != nil {
+		return nil, fmt.Errorf("[embeddedCertificates] CertPool.Add error: %w", err)
 	}
+	return sdCerts, nil
+}
 
-	// Diagnostics: surface exactly which certificates are embedded in the SOD.
-	// When selection fails (got:0) this is the only way to distinguish "DS cert
-	// absent" from "DS cert present but issuer/serial mismatch" from logs alone.
+// logEmbeddedCertificates lists the embedded certificates when no certificate matches a
+// SignerIdentifier: it is the only way to tell from logs alone whether the signer's
+// certificate is absent or present with a different issuer or serial number. Building each
+// issuer name is costly, so it does nothing unless debug logging is enabled.
+func logEmbeddedCertificates(sdCerts *GenericCertPool) {
+	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
 	slog.Debug("selectCertificate - embedded certificates in SignedData", "cnt", sdCerts.Count())
 	for i := range sdCerts.certificates {
 		c := &sdCerts.certificates[i]
@@ -1118,8 +1230,13 @@ func (si *SignerInfo) selectCertificate(sd *SignedData) (*Certificate, error) {
 		}
 		slog.Debug("selectCertificate - embedded cert", "idx", i, "serial", c.TbsCertificate.SerialNumber, "issuer", issuer)
 	}
+}
 
+// selectCertificate finds the signer's certificate among those embedded in the signed data
+// by matching the SignerIdentifier (SID).
+func (si *SignerInfo) selectCertificate(sdCerts *GenericCertPool) (*Certificate, error) {
 	var tmpCerts []Certificate
+	var err error
 
 	switch {
 	case si.Sid.Tag == 0 && si.Sid.Class == asn1.ClassContextSpecific:
@@ -1150,12 +1267,17 @@ func (si *SignerInfo) selectCertificate(sd *SignedData) (*Certificate, error) {
 				"sid", utils.BytesToHex(si.Sid.FullBytes))
 			return &sdCerts.certificates[0], nil
 		}
+		logEmbeddedCertificates(sdCerts)
 		return nil, fmt.Errorf("[selectCertificate] Expected a single matching Cert from within the SignedData (got:%d) (sid:%x)", len(tmpCerts), si.Sid.FullBytes)
 	}
 
 	return &tmpCerts[0], nil
 }
 
+// VerifyWithConfig verifies every SignerInfo in sd with SignerInfo.VerifyWithConfig and
+// returns their certificate chains concatenated. It fails if there are no SignerInfos or if
+// any one fails to verify. Each signer uses its own signing time unless the caller
+// supplies a ReferenceTime for all signers.
 func (sd *SignedData) VerifyWithConfig(config *CMSConfig, trustedCerts CertPool) (certChain [][]byte, err error) {
 	slog.Debug("SignedData.Verify")
 
@@ -1166,11 +1288,16 @@ func (sd *SignedData) VerifyWithConfig(config *CMSConfig, trustedCerts CertPool)
 		return nil, fmt.Errorf("[Verify] NO SignerInfos present")
 	}
 
+	sdCerts, err := sd.embeddedCertificates()
+	if err != nil {
+		return nil, fmt.Errorf("[Verify] %w", err)
+	}
+
 	// for-each signer-info
 	for siIdx := range sd.SignerInfos {
 		var tmpCertChain [][]byte
 
-		tmpCertChain, err = sd.SignerInfos[siIdx].VerifyWithConfig(config, sd, trustedCerts)
+		tmpCertChain, err = sd.SignerInfos[siIdx].verifyWithCertificates(config, sd, sdCerts, trustedCerts)
 		if err != nil {
 			return nil, fmt.Errorf("[Verify] si.Verify(idx:%d) error: %w", siIdx, err)
 		}
@@ -1181,6 +1308,7 @@ func (sd *SignedData) VerifyWithConfig(config *CMSConfig, trustedCerts CertPool)
 	return certChain, nil
 }
 
+// Verify is VerifyWithConfig with NewDefaultCMSConfig.
 func (sd *SignedData) Verify(trustedCerts CertPool) (certChain [][]byte, err error) {
 	return sd.VerifyWithConfig(NewDefaultCMSConfig(), trustedCerts)
 }
@@ -1211,15 +1339,19 @@ func (cert *Certificate) VerifyWithConfig(config *CMSConfig, trustedCerts CertPo
 	}
 
 	// determine the digest-alg for the cert
-	var certDigestAlg *asn1.ObjectIdentifier
-	certDigestAlg, err = cert.SignatureAlgorithm.DetermineDigestAlgFromSigAlgWithConfig(config)
+	if cert.SignatureAlgorithm.Algorithm.Equal(oid.OidRsaSsaPss) || cert.TbsCertificate.Signature.Algorithm.Equal(oid.OidRsaSsaPss) {
+		if !algorithmIdentifiersEqual(cert.SignatureAlgorithm, cert.TbsCertificate.Signature) {
+			return nil, fmt.Errorf("[Certificate.Verify] RSA-PSS signature algorithm differs from TBSCertificate")
+		}
+	}
+	verifier, err := cert.SignatureAlgorithm.signatureVerifier(config, nil)
 	if err != nil {
 		return certChain, fmt.Errorf("[Certificate.Verify] unable to determine digest-alg from signature-alg: %w", err)
 	}
 
 	// calculate the cert digest
 	var certDigest []byte
-	certDigest, err = config.Hasher.CryptoHashByOid(*certDigestAlg, cert.TbsCertificate.Raw)
+	certDigest, err = config.Hasher.CryptoHashByOid(verifier.digestAlg, cert.TbsCertificate.Raw)
 	if err != nil {
 		return nil, fmt.Errorf("[Certificate.Verify] CryptoHashByOid error: %w", err)
 	}
@@ -1237,7 +1369,7 @@ func (cert *Certificate) VerifyWithConfig(config *CMSConfig, trustedCerts CertPo
 
 	// test each parent cert until we find one that passes all checks
 	for i := range parentCerts {
-		if verifyParentCandidate(config, cert, &parentCerts[i], i, certDigestAlg, certDigest) != nil {
+		if verifyParentCandidate(config, cert, &parentCerts[i], i, verifier, certDigest) != nil {
 			continue
 		}
 
@@ -1254,7 +1386,7 @@ func (cert *Certificate) VerifyWithConfig(config *CMSConfig, trustedCerts CertPo
 // pathLen, keyUsage, EKU), within its validity period, and the actual signer of cert.
 // Rejection is logged at Warn when it indicates likely cert misconfiguration, or at
 // Debug for benign non-matches (e.g. trying alternate candidates from cross-signing).
-func verifyParentCandidate(config *CMSConfig, cert *Certificate, parent *Certificate, idx int, certDigestAlg *asn1.ObjectIdentifier, certDigest []byte) error {
+func verifyParentCandidate(config *CMSConfig, cert, parent *Certificate, idx int, verifier signatureVerifier, certDigest []byte) error {
 	// reject parent with unrecognized critical extensions
 	if unrecognized := parent.TbsCertificate.Extensions.UnrecognizedCriticalExtensions(); len(unrecognized) > 0 {
 		slog.Warn("Certificate.Verify - skipping parent cert with unrecognized critical extension", "idx", idx, "oid", unrecognized[0].ObjectId)
@@ -1312,7 +1444,7 @@ func verifyParentCandidate(config *CMSConfig, cert *Certificate, parent *Certifi
 	}
 
 	// verify the cryptographic signature
-	if tmpErr := VerifySignature(parent.TbsCertificate.SubjectPublicKeyInfo.FullBytes, *certDigestAlg, certDigest, cert.SignatureAlgorithm.Algorithm, cert.SignatureValue.Bytes); tmpErr != nil {
+	if tmpErr := verifier.verify(parent.TbsCertificate.SubjectPublicKeyInfo.FullBytes, certDigest, cert.SignatureValue.Bytes); tmpErr != nil {
 		slog.Debug("Certificate.Verify - skipping parent cert as it failed to verify the signature", "idx", idx)
 		return fmt.Errorf("signature verification failed: %w", tmpErr)
 	}
@@ -1345,6 +1477,8 @@ func checkParentValidityPeriod(validity Validity, refTime *time.Time, idx int) e
 	return nil
 }
 
+// Verify is VerifyWithConfig with NewDefaultCMSConfig. Because the default config has no
+// reference time, validity periods are not checked.
 func (cert *Certificate) Verify(trustedCerts CertPool) (certChain [][]byte, err error) {
 	return cert.VerifyWithConfig(NewDefaultCMSConfig(), trustedCerts)
 }
@@ -1371,6 +1505,8 @@ func asn1decodeBytes(config *CMSConfig, data []byte) ([]byte, error) {
 	return out, nil
 }
 
+// Asn1decodeSubjectPublicKeyInfo parses data as a DER SubjectPublicKeyInfo, returning an
+// error if decoding fails or bytes remain after it. The key itself is not validated.
 func Asn1decodeSubjectPublicKeyInfo(data []byte) (SubjectPublicKeyInfo, error) {
 	var out SubjectPublicKeyInfo
 
@@ -1382,22 +1518,23 @@ func Asn1decodeSubjectPublicKeyInfo(data []byte) (SubjectPublicKeyInfo, error) {
 	return out, nil
 }
 
+// EcNamedCurve pairs a named-curve OID with its elliptic curve, as returned by
+// CurveLookup.GetNamedCurves.
 type EcNamedCurve struct {
 	oid   asn1.ObjectIdentifier
-	curve elliptic.Curve
+	curve *cryptoutils.Curve
 }
 
+// IsEC reports whether the key's algorithm is id-ecPublicKey.
 func (subPubKeyInfo *SubjectPublicKeyInfo) IsEC() bool {
-	// verify Algorithm OID
-	var expOid asn1.ObjectIdentifier = oid.OidEcPublicKey
-	if !subPubKeyInfo.Algorithm.Algorithm.Equal(expOid) {
-		return false
-	}
-
-	return true
+	return subPubKeyInfo.Algorithm.Algorithm.Equal(oid.OidEcPublicKey)
 }
 
-func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurveWithConfig(config *CMSConfig) (curve *elliptic.Curve, err error) {
+// CurveWithConfig resolves the elliptic curve of an EC key. Explicitly specified domain
+// parameters are matched to a known curve by their prime p only (see
+// ECSpecifiedDomain.StandardCurve); otherwise the parameters are read as a named-curve OID.
+// It returns an error for non-EC keys and unsupported curves.
+func (subPubKeyInfo *SubjectPublicKeyInfo) CurveWithConfig(config *CMSConfig) (curve *cryptoutils.Curve, err error) {
 	/*
 	* Note: We avoid using 'ParsePKIXPublicKey' as it follows PKIX standard and only allows names curves,
 	*       but passports tend to use specified curves (i.e. curve parameters, even if corresponding to well-known curves)
@@ -1411,7 +1548,7 @@ func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurveWithConfig(config *CMSConfig) 
 	var specDomain *ECSpecifiedDomain
 	specDomain, err = ParseECSpecifiedDomain(&subPubKeyInfo.Algorithm)
 	if err == nil {
-		curve, err = specDomain.EcCurve(config)
+		curve, err = specDomain.StandardCurve(config)
 		if err != nil {
 			return nil, fmt.Errorf("[EcCurve] EcCurve error: %w", err)
 		}
@@ -1430,7 +1567,7 @@ func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurveWithConfig(config *CMSConfig) 
 		for i := range namedCurves {
 			if namedCurves[i].oid.Equal(tmpOid) {
 				// found
-				curve = &(namedCurves[i].curve)
+				curve = namedCurves[i].curve
 				break
 			}
 		}
@@ -1444,29 +1581,64 @@ func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurveWithConfig(config *CMSConfig) 
 	return curve, nil
 }
 
-func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurve() (curve *elliptic.Curve, err error) {
-	return subPubKeyInfo.EcCurveWithConfig(NewDefaultCMSConfig())
+// Curve is CurveWithConfig with NewDefaultCMSConfig.
+func (subPubKeyInfo *SubjectPublicKeyInfo) Curve() (curve *cryptoutils.Curve, err error) {
+	return subPubKeyInfo.CurveWithConfig(NewDefaultCMSConfig())
 }
 
-// EcPubKeyForCurve extracts and decodes the EC public key from the SubjectPublicKeyInfo
+// EcCurveWithConfig is CurveWithConfig, with the curve as a curve of crypto/elliptic.
+//
+// Deprecated: use CurveWithConfig. The methods of an elliptic.Curve are deprecated.
+func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurveWithConfig(config *CMSConfig) (curve *elliptic.Curve, err error) {
+	return ellipticCurve(subPubKeyInfo.CurveWithConfig(config))
+}
+
+// EcCurve is EcCurveWithConfig with NewDefaultCMSConfig.
+//
+// Deprecated: use Curve. The methods of an elliptic.Curve are deprecated.
+func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurve() (curve *elliptic.Curve, err error) {
+	return ellipticCurve(subPubKeyInfo.Curve())
+}
+
+func ellipticCurve(curve *cryptoutils.Curve, err error) (*elliptic.Curve, error) {
+	if err != nil {
+		return nil, err
+	}
+	out := curve.Elliptic()
+	return &out, nil
+}
+
+// EcPubKeyOnCurve extracts and decodes the EC public key from the SubjectPublicKeyInfo
 // using the caller-provided elliptic curve.
 //
-// This function does NOT derive or validate the curve from the key itself. Instead,
-// it assumes the provided curve is correct and attempts to decode the public key
-// bytes (in X9.62 uncompressed/compressed format) against that curve.
+// This function does NOT derive the curve from the key itself. Instead, it assumes the
+// provided curve is correct and attempts to decode the public key bytes (in X9.62
+// uncompressed format) against that curve.
 //
 // Callers MUST ensure that the supplied curve matches the expected domain parameters
 // for the key. Providing an incorrect curve may result in decoding failure or,
-// worse, successful decoding of an invalid point under the wrong curve.
+// worse, successful decoding of a point that happens to lie on the wrong curve.
 //
 // Returns an error if:
 //   - the SubjectPublicKeyInfo does not represent an EC key
-//   - the public key bytes cannot be decoded into a valid EC point for the given curve
+//   - the public key bytes cannot be decoded into a point on the given curve
+func (subPubKeyInfo *SubjectPublicKeyInfo) EcPubKeyOnCurve(curve *cryptoutils.Curve) (pubKey *cryptoutils.EcPoint, err error) {
+	// verify this is an EC key
+	if !subPubKeyInfo.IsEC() {
+		return nil, fmt.Errorf("[EcPubKeyOnCurve] Not an EC key")
+	}
+
+	pubKey, err = curve.DecodePoint(subPubKeyInfo.SubjectPublicKey.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("[EcPubKeyOnCurve] %w", err)
+	}
+
+	return pubKey, nil
+}
+
+// EcPubKeyForCurve is EcPubKeyOnCurve for a curve of crypto/elliptic.
 //
-// Security note:
-// This function performs minimal validation and does not check whether the point lies
-// on the curve beyond what DecodeX962EcPoint enforces. Additional validation may be
-// required depending on the trust model.
+// Deprecated: use EcPubKeyOnCurve. The methods of an elliptic.Curve are deprecated.
 func (subPubKeyInfo *SubjectPublicKeyInfo) EcPubKeyForCurve(curve elliptic.Curve) (pubKey *cryptoutils.EcPoint, err error) {
 	// verify this is an EC key
 	if !subPubKeyInfo.IsEC() {
@@ -1483,10 +1655,10 @@ func (subPubKeyInfo *SubjectPublicKeyInfo) EcPubKeyForCurve(curve elliptic.Curve
 	return pubKey, nil
 }
 
-// EcCurveAndPubKey resolves the elliptic curve and decodes the EC public key
+// EcPubKeyWithConfig resolves the elliptic curve and decodes the EC public key
 // from the SubjectPublicKeyInfo.
 //
-// The function first determines the curve from the key metadata (via EcCurve)
+// The function first determines the curve from the key metadata (via CurveWithConfig)
 // and attempts to decode the public key using that curve. If decoding fails,
 // it may optionally attempt a fallback by trying a set of alternative curves.
 //
@@ -1511,24 +1683,24 @@ func (subPubKeyInfo *SubjectPublicKeyInfo) EcPubKeyForCurve(curve elliptic.Curve
 // or malicious inputs. Callers SHOULD carefully configure or disable fallback
 // depending on their trust model. In high-assurance contexts, strict enforcement
 // of the advertised curve is typically preferred.
-func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurveAndPubKeyWithConfig(config *CMSConfig, allowCurveFallback bool) (curve *elliptic.Curve, pubKey *cryptoutils.EcPoint, err error) {
+func (subPubKeyInfo *SubjectPublicKeyInfo) EcPubKeyWithConfig(config *CMSConfig, allowCurveFallback bool) (curve *cryptoutils.Curve, pubKey *cryptoutils.EcPoint, err error) {
 	// verify this is an EC key
 	if !subPubKeyInfo.IsEC() {
 		return nil, nil, fmt.Errorf("[EcCurveAndPubKey] Not an EC key")
 	}
 
-	curve, err = subPubKeyInfo.EcCurveWithConfig(config)
+	curve, err = subPubKeyInfo.CurveWithConfig(config)
 	if err != nil {
 		return nil, nil, fmt.Errorf("[EcCurveAndPubKey] EcCurve error: %w", err)
 	}
 
-	pubKey, err = subPubKeyInfo.EcPubKeyForCurve(*curve)
+	pubKey, err = subPubKeyInfo.EcPubKeyOnCurve(curve)
 	if err != nil {
 		if !allowCurveFallback {
 			return nil, nil, fmt.Errorf("[EcCurveAndPubKey] EcPubKeyForCurve error: %w", err)
 		} else {
 			// log warning AND reset error, as we'll be attempting alternative curves
-			slog.Warn("[EcCurveAndPubKey] unable to get PublicKey for Curve, possible Curve mismatch, trying alternative curves", "origCurve", GetCurveName(*curve), "subjectPublicKey", utils.BytesToHex(subPubKeyInfo.SubjectPublicKey.Bytes))
+			slog.Warn("[EcCurveAndPubKey] unable to get PublicKey for Curve, possible Curve mismatch, trying alternative curves", "origCurve", curve.Name(), "subjectPublicKey", utils.BytesToHex(subPubKeyInfo.SubjectPublicKey.Bytes))
 			err = nil
 		}
 	} else {
@@ -1540,18 +1712,17 @@ func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurveAndPubKeyWithConfig(config *CM
 	{
 		slog.Debug("[EcCurveAndPubKey] evaluating alternative curves...")
 
-		for _, altCurve := range getAlternativeCurvesFn(*curve) {
-			altCurveName := GetCurveName(altCurve)
-			slog.Debug("[EcCurveAndPubKey] trying alternative curve", "curve", altCurveName)
+		for _, altCurve := range getAlternativeCurvesFn(curve) {
+			slog.Debug("[EcCurveAndPubKey] trying alternative curve", "curve", altCurve.Name())
 
-			pubKey, err := subPubKeyInfo.EcPubKeyForCurve(altCurve)
+			pubKey, err := subPubKeyInfo.EcPubKeyOnCurve(altCurve)
 			if err != nil {
-				slog.Debug("[EcCurveAndPubKey] alternative curve not valid for public-key", "altCurve", altCurveName)
+				slog.Debug("[EcCurveAndPubKey] alternative curve not valid for public-key", "altCurve", altCurve.Name())
 			}
 
 			if pubKey != nil {
-				slog.Warn("[EcCurveAndPubKey] valid alternative curve found", "origCurve", GetCurveName(*curve), "altCurve", altCurveName, "subjectPublicKey", utils.BytesToHex(subPubKeyInfo.SubjectPublicKey.Bytes))
-				return &altCurve, pubKey, nil
+				slog.Warn("[EcCurveAndPubKey] valid alternative curve found", "origCurve", curve.Name(), "altCurve", altCurve.Name(), "subjectPublicKey", utils.BytesToHex(subPubKeyInfo.SubjectPublicKey.Bytes))
+				return altCurve, pubKey, nil
 			}
 		}
 	}
@@ -1559,20 +1730,50 @@ func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurveAndPubKeyWithConfig(config *CM
 	return nil, nil, fmt.Errorf("[EcCurveAndPubKey] Unable to get PublicKey")
 }
 
+// EcPubKey is EcPubKeyWithConfig with NewDefaultCMSConfig.
+func (subPubKeyInfo *SubjectPublicKeyInfo) EcPubKey(allowCurveFallback bool) (curve *cryptoutils.Curve, pubKey *cryptoutils.EcPoint, err error) {
+	return subPubKeyInfo.EcPubKeyWithConfig(NewDefaultCMSConfig(), allowCurveFallback)
+}
+
+// EcCurveAndPubKeyWithConfig is EcPubKeyWithConfig, with the curve as a curve of
+// crypto/elliptic.
+//
+// Deprecated: use EcPubKeyWithConfig. The methods of an elliptic.Curve are deprecated.
+func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurveAndPubKeyWithConfig(config *CMSConfig, allowCurveFallback bool) (curve *elliptic.Curve, pubKey *cryptoutils.EcPoint, err error) {
+	resolved, pubKey, err := subPubKeyInfo.EcPubKeyWithConfig(config, allowCurveFallback)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := resolved.Elliptic()
+	return &out, pubKey, nil
+}
+
+// EcCurveAndPubKey is EcCurveAndPubKeyWithConfig with NewDefaultCMSConfig.
+//
+// Deprecated: use EcPubKey. The methods of an elliptic.Curve are deprecated.
 func (subPubKeyInfo *SubjectPublicKeyInfo) EcCurveAndPubKey(allowCurveFallback bool) (curve *elliptic.Curve, pubKey *cryptoutils.EcPoint, err error) {
 	return subPubKeyInfo.EcCurveAndPubKeyWithConfig(NewDefaultCMSConfig(), allowCurveFallback)
 }
 
+// IsRSA reports whether the key's algorithm is rsaEncryption.
 func (subPubKeyInfo *SubjectPublicKeyInfo) IsRSA() bool {
-	// verify Algorithm OID
-	var expOid asn1.ObjectIdentifier = oid.OidRsaEncryption
-	if !subPubKeyInfo.Algorithm.Algorithm.Equal(expOid) {
-		return false
-	}
-
-	return true
+	return subPubKeyInfo.Algorithm.Algorithm.Equal(oid.OidRsaEncryption)
 }
 
+// maxRsaModulusBits bounds the RSA keys accepted from untrusted certificates and DG15: the
+// cost of using a key grows with its size, and keys are used before their certificate chain
+// is checked. It is OpenSSL's limit (OPENSSL_RSA_MAX_MODULUS_BITS); the largest CSCA key in
+// the 2026 ICAO and German master lists is 6144 bits.
+const maxRsaModulusBits = 16384
+
+// maxRsaPublicExponent is crypto/rsa's limit. Enforcing it when decoding means Active
+// Authentication, which uses raw RSA rather than crypto/rsa, accepts the same keys as CMS
+// verification, on 32- and 64-bit platforms alike.
+const maxRsaPublicExponent = 1<<31 - 1
+
+// RsaPubKey decodes the RSA public key, returning an error if the key is not RSA, cannot be
+// decoded, or has a non-positive modulus or an exponent that is even or not greater than 1.
+// It also rejects a modulus over 16384 bits and an exponent over 2^31-1.
 func (subPubKeyInfo *SubjectPublicKeyInfo) RsaPubKey() (*cryptoutils.RsaPublicKey, error) {
 	var err error
 	var out cryptoutils.RsaPublicKey
@@ -1600,8 +1801,16 @@ func validateRsaPublicKey(pubKey cryptoutils.RsaPublicKey) error {
 		return fmt.Errorf("[validateRSAPublicKey] invalid modulus N")
 	}
 
+	if bits := pubKey.N.BitLen(); bits > maxRsaModulusBits {
+		return fmt.Errorf("[validateRSAPublicKey] modulus too large (%d bits, maximum %d)", bits, maxRsaModulusBits)
+	}
+
 	if pubKey.E <= 1 {
 		return fmt.Errorf("[validateRSAPublicKey] invalid exponent E")
+	}
+
+	if pubKey.E > maxRsaPublicExponent {
+		return fmt.Errorf("[validateRSAPublicKey] exponent too large (maximum %d)", maxRsaPublicExponent)
 	}
 
 	if pubKey.E%2 == 0 { // even check
@@ -1611,6 +1820,9 @@ func validateRsaPublicKey(pubKey cryptoutils.RsaPublicKey) error {
 	return nil
 }
 
+// ECSpecifiedDomain holds explicitly specified EC domain parameters (the SpecifiedECDomain
+// form of id-ecPublicKey parameters), which passports often use instead of a named-curve
+// OID. Only prime fields are accepted by ParseECSpecifiedDomain.
 type ECSpecifiedDomain struct {
 	Raw      asn1.RawContent       `json:"raw"`
 	Version  int                   `json:"version"`
@@ -1658,6 +1870,9 @@ func ParseECSpecifiedDomain(algIdentifier *AlgorithmIdentifier) (out *ECSpecifie
 	return out, nil
 }
 
+// StandardCurve returns the supported curve over the prime field of these domain parameters,
+// which are matched by their prime p only.
+//
 // Technically we should support 'total' cryptographic agility and allow the MRTD to
 // dictate any DH/ECDH parameters of its choosing. However, it's more likely that MRTDs
 // are referencing well-known parameters instead of using random (and potentially unsafe)
@@ -1676,7 +1891,7 @@ func ParseECSpecifiedDomain(algIdentifier *AlgorithmIdentifier) (out *ECSpecifie
 //	SubjectPublicKeyInfo  ::=  SEQUENCE  {
 //	   algorithm            AlgorithmIdentifier,
 //	   subjectPublicKey     BIT STRING  }
-func (specDomain ECSpecifiedDomain) EcCurve(config *CMSConfig) (*elliptic.Curve, error) {
+func (specDomain ECSpecifiedDomain) StandardCurve(config *CMSConfig) (*cryptoutils.Curve, error) {
 	slog.Debug("EcCurve", "Params", utils.BytesToHex(specDomain.FieldId.Parameters.Bytes))
 
 	// NB sometimes there can be leading zero
@@ -1686,16 +1901,23 @@ func (specDomain ECSpecifiedDomain) EcCurve(config *CMSConfig) (*elliptic.Curve,
 	// NB we currently expect the use of standard curve, we may need to support custom curves in the future (but hopefully not)
 	lookupCurves := config.CurveLookup.GetLookupCurves()
 	for i := 0; i < len(lookupCurves); i++ {
-		var ec elliptic.Curve = lookupCurves[i]
+		curve := cryptoutils.CurveFromElliptic(lookupCurves[i])
 
 		// match using the 'prime field' (P)
-		if slices.Equal(ec.Params().P.Bytes(), specDomainPBytes) {
+		if curve != nil && slices.Equal(curve.Prime().Bytes(), specDomainPBytes) {
 			slog.Debug("EcCurve", "curveIdx", i, "specDomain", specDomain)
-			return &ec, nil
+			return curve, nil
 		}
 	}
 
 	return nil, fmt.Errorf("(ECSpecifiedDomain.EcCurve) unsupported CA EC (Params:%x) (Raw:%x)", specDomain.FieldId.Parameters.Bytes, specDomain.Raw)
+}
+
+// EcCurve is StandardCurve, with the curve as a curve of crypto/elliptic.
+//
+// Deprecated: use StandardCurve. The methods of an elliptic.Curve are deprecated.
+func (specDomain ECSpecifiedDomain) EcCurve(config *CMSConfig) (*elliptic.Curve, error) {
+	return ellipticCurve(specDomain.StandardCurve(config))
 }
 
 /*
@@ -1709,9 +1931,10 @@ RSASSA-PSS-params ::= SEQUENCE {
       }
 */
 
+// RsaSsaPssParams contains the optional encoded fields of RSASSA-PSS-params (RFC 4055).
 type RsaSsaPssParams struct {
-	HashAlgorithm    AlgorithmIdentifier `asn1:"explicit,tag:0" json:"hashAlgorithm"`
-	MaskGenAlgorithm AlgorithmIdentifier `asn1:"explicit,tag:1" json:"maskGenAlgorithm"`
+	HashAlgorithm    AlgorithmIdentifier `asn1:"explicit,optional,tag:0" json:"hashAlgorithm"`
+	MaskGenAlgorithm AlgorithmIdentifier `asn1:"explicit,optional,tag:1" json:"maskGenAlgorithm"`
 	SaltLength       *big.Int            `asn1:"explicit,optional,tag:2" json:"saltLength"`
 	TrailerField     *big.Int            `asn1:"explicit,optional,tag:3" json:"trailerField"`
 }
@@ -1719,36 +1942,15 @@ type RsaSsaPssParams struct {
 // determines the digest algorithm from the provided signature algorithm
 // e.g. OidSha512WithRSAEncryption -> OidHashAlgorithmSHA512
 func (signature AlgorithmIdentifier) DetermineDigestAlgFromSigAlgWithConfig(config *CMSConfig) (*asn1.ObjectIdentifier, error) {
-	var digestAlg asn1.ObjectIdentifier
-
-	if signature.Algorithm.Equal(oid.OidRsaSsaPss) {
-		/*
-		* special handling for RSA-PSS
-		 */
-		var tmpParams RsaSsaPssParams
-
-		err := config.Parser.ParseAsn1(signature.Parameters.FullBytes, false, &tmpParams)
-		if err != nil {
-			return nil, fmt.Errorf("(AlgorithmIdentifier.DetermineDigestAlg) error: %w", err)
-		}
-
-		digestAlg = tmpParams.HashAlgorithm.Algorithm
-	} else {
-		/*
-		* regular OID lookup for others
-		 */
-		var ok bool
-
-		digestAlg, ok = config.SigAlgMap[signature.Algorithm.String()]
-
-		if !ok {
-			return nil, fmt.Errorf("(AlgorithmIdentifier.DetermineDigestAlg) unable to resolve digest algorithm from signature algorithm (sig-oid: %s)", signature.Algorithm.String())
-		}
+	verifier, err := signature.signatureVerifier(config, nil)
+	if err != nil {
+		return nil, err
 	}
-
-	return &digestAlg, nil
+	return &verifier.digestAlg, nil
 }
 
+// DetermineDigestAlgFromSigAlg is DetermineDigestAlgFromSigAlgWithConfig with
+// NewDefaultCMSConfig.
 func (signature AlgorithmIdentifier) DetermineDigestAlgFromSigAlg() (*asn1.ObjectIdentifier, error) {
 	return signature.DetermineDigestAlgFromSigAlgWithConfig(NewDefaultCMSConfig())
 }

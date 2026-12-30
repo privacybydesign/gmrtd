@@ -6,12 +6,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/asn1"
 	"math/big"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/gmrtd/gmrtd/cms"
 	"github.com/gmrtd/gmrtd/cryptoutils"
 	"github.com/gmrtd/gmrtd/document"
 	"github.com/gmrtd/gmrtd/iso7816"
@@ -147,6 +151,54 @@ func TestDoActiveAuth(t *testing.T) {
 		}
 	}
 
+}
+
+func TestDoActiveAuthCapturesReplayableECDSAEvidence(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dg15, err := makeDG15FromECPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc document.Document
+	if err := doc.NewDG(15, dg15); err != nil {
+		t.Fatal(err)
+	}
+	challenge := utils.HexToBytes("96302b0f3d7e7864")
+	// Without a DG14 ActiveAuthenticationInfo the hash isn't signalled, so verification tries
+	// each permitted hash for the curve, curve-matched first: SHA-256 for P-256. The response
+	// uses the ICAO plain r||s encoding.
+	r, s, err := ecdsa.Sign(rand.Reader, key, cryptoutils.CryptoHash(crypto.SHA256, challenge))
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature := concatRSFixed(key.Curve, r, s)
+	var chip iso7816.MockTransceiver
+	chip.AddReqRsp("008800000896302b0f3d7e786400", utils.BytesToHex(signature)+"9000")
+	aa, err := NewActiveAuth(iso7816.NewNfcSession(&chip), &doc).WithChallenge(challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := aa.DoActiveAuth()
+	if err != nil || result == nil || !result.Success || result.Evidence == nil {
+		t.Fatalf("expected successful ECDSA capture, err=%v", err)
+	}
+	evidence := result.Evidence
+	if !evidence.Algorithm.Equal(oid.OidEcPublicKey) || !bytes.Equal(evidence.Nonce, challenge) || !bytes.Equal(evidence.Signature, signature) {
+		t.Fatal("captured evidence differs from the EC key, challenge or signature used in the exchange")
+	}
+	replayed, err := VerifyEvidence(&doc, evidence)
+	if err != nil || replayed == nil || !replayed.Success {
+		t.Fatalf("ECDSA replay failed: %v", err)
+	}
+	changed := *evidence
+	changed.Nonce = bytes.Clone(challenge)
+	changed.Nonce[0] ^= 1
+	if got, err := VerifyEvidence(&doc, &changed); err == nil || (got != nil && got.Success) {
+		t.Fatal("accepted the captured signature for a different nonce")
+	}
 }
 
 func TestWithChallenge(t *testing.T) {
@@ -481,7 +533,7 @@ func TestEcdsaValidateActiveAuthSignatureAllCurves(t *testing.T) {
 		}
 
 		rndIfd := cryptoutils.RandomBytes(8)
-		hashAlg := cryptoutils.CryptoHashFromEcPubKey(&priv.PublicKey) // your util: should map P-256->SHA-256, P-384->SHA-384, P-521->SHA-512 (commonly)
+		hashAlg := cryptoutils.CryptoHashForCurve(cryptoutils.CurveFromElliptic(c.ec)) // P-256->SHA-256, P-384->SHA-384, P-521->SHA-512
 		hash := cryptoutils.CryptoHash(hashAlg, rndIfd)
 
 		r, s, err := ecdsa.Sign(rand.Reader, priv, hash)
@@ -611,7 +663,7 @@ func TestEcdsaValidateActiveAuthSignatureDERFormat(t *testing.T) {
 		}
 
 		rndIfd := cryptoutils.RandomBytes(8)
-		hashAlg := cryptoutils.CryptoHashFromEcPubKey(&priv.PublicKey)
+		hashAlg := cryptoutils.CryptoHashForCurve(cryptoutils.CurveFromElliptic(c.ec))
 		hash := cryptoutils.CryptoHash(hashAlg, rndIfd)
 
 		r, s, err := ecdsa.Sign(rand.Reader, priv, hash)
@@ -768,6 +820,200 @@ func TestEcdsaValidateActiveAuthSignatureShorterHash(t *testing.T) {
 	}
 }
 
+// A DG14 holding the ActiveAuthenticationInfo sample from the document package's tests,
+// which names ecdsa-plain-SHA512.
+const dg14AaSha512Hex = "6E1B311930170606678108010105020101060A04007F00070101040105"
+
+// Build DG14 with one ActiveAuthenticationInfo per algorithm:
+// DG14 = 0x6E || len || SET OF SecurityInfo
+func makeDG14WithAaSignatureAlgorithms(t *testing.T, sigAlgs ...asn1.ObjectIdentifier) []byte {
+	t.Helper()
+
+	var infos []byte
+	for _, sigAlg := range sigAlgs {
+		info, err := asn1.Marshal(struct {
+			Protocol           asn1.ObjectIdentifier
+			Version            int
+			SignatureAlgorithm asn1.ObjectIdentifier
+		}{oid.OidIcaoMrtdSecurityAaProtocolObject, 1, sigAlg})
+		if err != nil {
+			t.Fatalf("ActiveAuthenticationInfo: %v", err)
+		}
+		infos = append(infos, info...)
+	}
+
+	return tlv.NewTlvSimpleNode(0x6E, tlv.NewTlvSimpleNode(0x31, infos).Encode()).Encode()
+}
+
+func TestDeclaredAaHashes(t *testing.T) {
+	sample, err := document.NewDG14(utils.HexToBytes(dg14AaSha512Hex))
+	if err != nil {
+		t.Fatalf("NewDG14: %v", err)
+	}
+
+	withAlgs := func(sigAlgs ...asn1.ObjectIdentifier) *document.DG14 {
+		infos := make([]document.ActiveAuthenticationInfo, 0, len(sigAlgs))
+		for _, sigAlg := range sigAlgs {
+			infos = append(infos, document.ActiveAuthenticationInfo{
+				Protocol:           oid.OidIcaoMrtdSecurityAaProtocolObject,
+				Version:            1,
+				SignatureAlgorithm: sigAlg,
+			})
+		}
+		return &document.DG14{SecInfos: &document.SecurityInfos{ActiveAuthInfos: infos}}
+	}
+
+	var repeated []asn1.ObjectIdentifier
+	for range 500 {
+		repeated = append(repeated, oid.OidEcdsaPlainSHA256, oid.OidEcdsaPlainSHA384)
+	}
+
+	testCases := []struct {
+		name string
+		dg14 *document.DG14
+		want []crypto.Hash
+	}{
+		{"no DG14", nil, nil},
+		{"DG14 without SecurityInfos", &document.DG14{}, nil},
+		{"no ActiveAuthenticationInfo", withAlgs(), nil},
+		{"SHA-224", withAlgs(oid.OidEcdsaPlainSHA224), []crypto.Hash{crypto.SHA224}},
+		{"SHA-256", withAlgs(oid.OidEcdsaPlainSHA256), []crypto.Hash{crypto.SHA256}},
+		{"SHA-384", withAlgs(oid.OidEcdsaPlainSHA384), []crypto.Hash{crypto.SHA384}},
+		{"SHA-512", withAlgs(oid.OidEcdsaPlainSHA512), []crypto.Hash{crypto.SHA512}},
+		{"sample record", sample, []crypto.Hash{crypto.SHA512}},
+		{"SHA-1 is not permitted", withAlgs(oid.OidEcdsaPlainSHA1), nil},
+		{"RIPEMD-160 is not permitted", withAlgs(oid.OidEcdsaPlainRIPEMD160), nil},
+		{"DER-format ECDSA identifier", withAlgs(oid.OidEcdsaWithSHA256), nil},
+		{"unknown identifier", withAlgs(asn1.ObjectIdentifier{1, 2, 3}), nil},
+		{"empty identifier", withAlgs(nil), nil},
+		{"file order, skipping what is not permitted", withAlgs(oid.OidEcdsaPlainSHA512, oid.OidEcdsaPlainSHA1, oid.OidEcdsaPlainSHA256), []crypto.Hash{crypto.SHA512, crypto.SHA256}},
+		{"repeated records", withAlgs(repeated...), []crypto.Hash{crypto.SHA256, crypto.SHA384}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := declaredAaHashes(tc.dg14); !slices.Equal(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHashesToTry(t *testing.T) {
+	testCases := []struct {
+		name     string
+		declared []crypto.Hash
+		curve    *cryptoutils.Curve
+		want     []crypto.Hash
+	}{
+		{"nothing declared", nil, cryptoutils.P256(), []crypto.Hash{crypto.SHA256, crypto.SHA224}},
+		{"declared is the curve default", []crypto.Hash{crypto.SHA384}, cryptoutils.P384(), []crypto.Hash{crypto.SHA384, crypto.SHA256, crypto.SHA224}},
+		{"declared is shorter than the default", []crypto.Hash{crypto.SHA256}, cryptoutils.P384(), []crypto.Hash{crypto.SHA256, crypto.SHA384, crypto.SHA224}},
+		{"declared is longer than the key", []crypto.Hash{crypto.SHA512}, cryptoutils.BrainpoolP256r1(), []crypto.Hash{crypto.SHA512, crypto.SHA256, crypto.SHA224}},
+		{"two declared", []crypto.Hash{crypto.SHA512, crypto.SHA224}, cryptoutils.P256(), []crypto.Hash{crypto.SHA512, crypto.SHA224, crypto.SHA256}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hashesToTry(tc.declared, tc.curve); !slices.Equal(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("leaves the declared list alone", func(t *testing.T) {
+		declared := append(make([]crypto.Hash, 0, 8), crypto.SHA512)
+		hashesToTry(declared, cryptoutils.P256())
+		if spare := declared[:2][1]; spare != 0 {
+			t.Errorf("wrote %v into the caller's slice", spare)
+		}
+	})
+}
+
+// TestEcdsaActiveAuthUsesDeclaredHash checks that the hash DG14 declares is used during the
+// exchange with the chip and again when the captured evidence is verified, and that a
+// signature made with a hash longer than the key verifies only because of the declaration.
+func TestEcdsaActiveAuthUsesDeclaredHash(t *testing.T) {
+	// The builder reproduces the sample record, so the cases below run on the encoding a
+	// chip sent.
+	if got := makeDG14WithAaSignatureAlgorithms(t, oid.OidEcdsaPlainSHA512); !bytes.Equal(got, utils.HexToBytes(dg14AaSha512Hex)) {
+		t.Fatalf("built DG14 %x differs from the sample", got)
+	}
+
+	testCases := []struct {
+		name     string
+		curve    elliptic.Curve
+		signed   crypto.Hash           // the hash the chip signs with
+		declared asn1.ObjectIdentifier // the algorithm DG14 names
+		der      bool
+		want     bool // with the document's DG14
+		wantDG15 bool // with DG15 alone
+	}{
+		{"declared and signed with the curve default", elliptic.P256(), crypto.SHA256, oid.OidEcdsaPlainSHA256, false, true, true},
+		{"declared hash is shorter than the default", elliptic.P384(), crypto.SHA256, oid.OidEcdsaPlainSHA256, false, true, true},
+		{"declared hash is longer than a 256-bit key", elliptic.P256(), crypto.SHA512, oid.OidEcdsaPlainSHA512, false, true, false},
+		{"declared hash is longer than a 384-bit key", elliptic.P384(), crypto.SHA512, oid.OidEcdsaPlainSHA512, false, true, false},
+		{"longer hash with a DER signature", elliptic.P256(), crypto.SHA512, oid.OidEcdsaPlainSHA512, true, true, false},
+		{"signed with a permitted hash other than the declared one", elliptic.P384(), crypto.SHA384, oid.OidEcdsaPlainSHA256, false, true, true},
+		{"signed with a longer hash that is not declared", elliptic.P256(), crypto.SHA512, oid.OidEcdsaPlainSHA256, false, false, false},
+		{"SHA-1 declared and used", elliptic.P256(), crypto.SHA1, oid.OidEcdsaPlainSHA1, false, false, false},
+	}
+	verified := func(result *document.ActiveAuthResult, err error) bool {
+		return err == nil && result != nil && result.Success
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := ecdsa.GenerateKey(tc.curve, rand.Reader)
+			if err != nil {
+				t.Fatalf("keygen: %v", err)
+			}
+			dg15, err := makeDG15FromECPublicKey(&key.PublicKey)
+			if err != nil {
+				t.Fatalf("DG15 build: %v", err)
+			}
+			var doc document.Document
+			if err := doc.NewDG(15, dg15); err != nil {
+				t.Fatalf("NewDG(15): %v", err)
+			}
+			if err := doc.NewDG(14, makeDG14WithAaSignatureAlgorithms(t, tc.declared)); err != nil {
+				t.Fatalf("NewDG(14): %v", err)
+			}
+
+			nonce := cryptoutils.RandomBytes(8)
+			r, s, err := ecdsa.Sign(rand.Reader, key, cryptoutils.CryptoHash(tc.signed, nonce))
+			if err != nil {
+				t.Fatalf("sign: %v", err)
+			}
+			signature := concatRSFixed(tc.curve, r, s)
+			if tc.der {
+				if signature, err = encodeDERSignature(r, s); err != nil {
+					t.Fatalf("DER encode: %v", err)
+				}
+			}
+
+			var chip iso7816.MockTransceiver
+			chip.AddReqRsp("0088000008"+utils.BytesToHex(nonce)+"00", utils.BytesToHex(signature)+"9000")
+			aa, err := NewActiveAuth(iso7816.NewNfcSession(&chip), &doc).WithChallenge(nonce)
+			if err != nil {
+				t.Fatalf("WithChallenge: %v", err)
+			}
+			result, err := aa.DoActiveAuth()
+			if got := verified(result, err); got != tc.want {
+				t.Errorf("DoActiveAuth: verified=%t, want %t (err: %v)", got, tc.want, err)
+			}
+
+			evidence := &document.ActiveAuthEvidence{Algorithm: oid.OidEcPublicKey, Nonce: nonce, Signature: signature}
+			result, err = VerifyEvidence(&doc, evidence)
+			if got := verified(result, err); got != tc.want {
+				t.Errorf("VerifyEvidence: verified=%t, want %t (err: %v)", got, tc.want, err)
+			}
+
+			result, err = ValidateActiveAuthSignature(doc.Mf.Lds1.Dg15, signature, nonce)
+			if got := verified(result, err); got != tc.wantDG15 {
+				t.Errorf("ValidateActiveAuthSignature with DG15 alone: verified=%t, want %t (err: %v)", got, tc.wantDG15, err)
+			}
+		})
+	}
+}
+
 // TestParseEcdsaSignaturePlain tests the parseEcdsaSignaturePlain function
 func TestParseEcdsaSignaturePlain(t *testing.T) {
 	curve := elliptic.P256()
@@ -889,6 +1135,86 @@ func TestParseEcdsaSignatureDER(t *testing.T) {
 	})
 }
 
+func TestActiveAuthRejectsUnusableDG15Key(t *testing.T) {
+	curve, err := asn1.Marshal(oid.OidPrime256v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki := func(algorithm asn1.ObjectIdentifier, parameters []byte) []byte {
+		t.Helper()
+		key, err := asn1.Marshal(cms.SubjectPublicKeyInfo{
+			Algorithm:        cms.AlgorithmIdentifier{Algorithm: algorithm, Parameters: asn1.RawValue{FullBytes: parameters}},
+			SubjectPublicKey: asn1.BitString{Bytes: []byte{0x04}, BitLength: 8},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	for _, tc := range []struct {
+		name string
+		key  []byte
+		want string
+	}{
+		{"malformed SPKI", []byte{0x30}, "Asn1decodeSubjectPublicKeyInfo"},
+		{"unsupported Ed25519 algorithm", spki(asn1.ObjectIdentifier{1, 3, 101, 112}, nil), "unsupported SubjectPublicKeyInfo"},
+		{"invalid RSA key", spki(oid.OidRsaEncryption, asn1.NullBytes), "RsaPubKey error"},
+		{"invalid EC point", spki(oid.OidEcPublicKey, curve), "EcCurveAndPubKey error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var doc document.Document
+			if err := doc.NewDG(15, tlv.NewTlvSimpleNode(0x6F, tc.key).Encode()); err != nil {
+				t.Fatal(err)
+			}
+			nfc := iso7816.NewNfcSession(&iso7816.StaticTransceiver{RApdu: utils.HexToBytes("019000")})
+			result, err := NewActiveAuth(nfc, &doc).DoActiveAuth()
+			if err == nil || !strings.Contains(err.Error(), tc.want) || (result != nil && result.Success) {
+				t.Fatalf("expected unsuccessful AA with %q, got result %v, error %v", tc.want, result, err)
+			}
+		})
+	}
+}
+
+func TestActiveAuthRejectsUndersizedRSAKey(t *testing.T) {
+	modulus := new(big.Int).Lsh(big.NewInt(1), 1022)
+	modulus.SetBit(modulus, 0, 1)
+	spki, err := x509.MarshalPKIXPublicKey(&rsa.PublicKey{N: modulus, E: 65537})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc document.Document
+	if err := doc.NewDG(15, tlv.NewTlvSimpleNode(0x6F, spki).Encode()); err != nil {
+		t.Fatal(err)
+	}
+	nfc := iso7816.NewNfcSession(&iso7816.StaticTransceiver{RApdu: utils.HexToBytes("019000")})
+	result, err := NewActiveAuth(nfc, &doc).DoActiveAuth()
+	if err == nil || !strings.Contains(err.Error(), "RSA modulus too small (1023 bits") || result == nil || result.Success {
+		t.Fatalf("expected AA to reject a 1023-bit modulus, got result %v, error %v", result, err)
+	}
+}
+
+func TestVerifyEvidenceRejectsOversizedRSAKey(t *testing.T) {
+	modulus := new(big.Int).Lsh(big.NewInt(1), 16384)
+	modulus.SetBit(modulus, 0, 1)
+	spki, err := x509.MarshalPKIXPublicKey(&rsa.PublicKey{N: modulus, E: 65537})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc document.Document
+	if err := doc.NewDG(15, tlv.NewTlvSimpleNode(0x6F, spki).Encode()); err != nil {
+		t.Fatal(err)
+	}
+	evidence := &document.ActiveAuthEvidence{
+		Algorithm: oid.OidRsaEncryption,
+		Nonce:     make([]byte, 8),
+		Signature: bytes.Repeat([]byte{0x01}, 2049),
+	}
+	result, err := VerifyEvidence(&doc, evidence)
+	if err == nil || !strings.Contains(err.Error(), "modulus too large (16385 bits") || result == nil || result.Success {
+		t.Fatalf("expected AA to reject a 16385-bit modulus, got result %v, error %v", result, err)
+	}
+}
+
 func TestValidateActiveAuthSignatureRsaEmptyAuthRspBytes(t *testing.T) {
 	var dg15bytes []byte = utils.HexToBytes("6f8201023081ff300d06092a864886f70d01010105000381ed003081e90281e100bb8f93f4dc95e205cda17c6927ab1e365b13065d03cd12e0fce95d96840529453202f56cc4c13f77cd062930c8bc89a2873b257045c286e601cf3c09323a53103314902804aa10a314628ce222206a8866946a36b442041bb54ac81e6855dd1d6e16101833d65a191c20ac8b33b8a1a32920f46043f8031cf2bc17417030865fc5be5a39dee423bcba3ca8177168eb23cfe01ba43ec87711b1cfff85db46f300dd8ae317b50d543b573e119e23af7070d0b2fed6a3b2313a5ec02a531aaed1741f4390d1013e2a0f081eac5dc8b0a1b2c6bdb1206f08d30e3643e1e5bdf536110203010001")
 	// NB empty authRspBytes to trigger RSA decrypt error
@@ -963,17 +1289,23 @@ func TestVerifyEvidence(t *testing.T) {
 		}
 	})
 
-	t.Run("oversized field", func(t *testing.T) {
-		e := &document.ActiveAuthEvidence{
-			Algorithm: validEvidence.Algorithm,
-			Nonce:     validEvidence.Nonce,
-			Signature: make([]byte, maxEvidenceFieldLen+1),
-		}
-		_, err := VerifyEvidence(doc, e)
-		if err == nil {
-			t.Error("expected error for oversized Signature")
-		}
-	})
+	oversized := make([]byte, maxEvidenceFieldLen+1)
+	for _, tc := range []struct {
+		name         string
+		setOversized func(*document.ActiveAuthEvidence)
+	}{
+		{"Nonce", func(e *document.ActiveAuthEvidence) { e.Nonce = oversized }},
+		{"Signature", func(e *document.ActiveAuthEvidence) { e.Signature = oversized }},
+	} {
+		t.Run("oversized "+tc.name, func(t *testing.T) {
+			input := *validEvidence
+			tc.setOversized(&input)
+			result, err := VerifyEvidence(doc, &input)
+			if result != nil || err == nil || !strings.Contains(err.Error(), "evidence field exceeds maximum length") {
+				t.Fatalf("expected field size error and nil result, got result %v, err %v", result, err)
+			}
+		})
+	}
 
 	t.Run("nil DG15", func(t *testing.T) {
 		emptyDoc := &document.Document{}

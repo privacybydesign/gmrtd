@@ -10,13 +10,17 @@ import (
 	"github.com/gmrtd/gmrtd/utils"
 )
 
-const INS_MANAGE_SE = byte(0x22)
-const INS_EXTERNAL_AUTHENTICATE = byte(0x82)
-const INS_GET_CHALLENGE = byte(0x84)
-const INS_GENERAL_AUTHENTICATE = byte(0x86)
-const INS_INTERNAL_AUTHENTICATE = byte(0x88)
-const INS_SELECT = byte(0xA4)
-const INS_READ_BINARY = byte(0xB0)
+// Instruction (INS) bytes of the ISO/IEC 7816-4 commands used by NfcSession.
+const (
+	INS_MANAGE_SE             = byte(0x22)
+	INS_EXTERNAL_AUTHENTICATE = byte(0x82)
+	INS_GET_CHALLENGE         = byte(0x84)
+	INS_GENERAL_AUTHENTICATE  = byte(0x86)
+	INS_INTERNAL_AUTHENTICATE = byte(0x88)
+	INS_SELECT                = byte(0xA4)
+	INS_READ_BINARY           = byte(0xB0)
+	INS_READ_BINARY_ODD       = byte(0xB1)
+)
 
 // default to 65,535 maximum file (TLV) size
 // - as we always read the first 4 bytes (so max 2 byte length)
@@ -41,14 +45,15 @@ const authShortLe = 256
 // must restart the protocol (from MSE:Set AT) instead - see pace.DoPACE / chipauth.
 var ErrExtendedLeRejected = errors.New("chip rejected extended Le (6700)")
 
-// TODO - extended length support? odd INS read-binary can support larger offset.. and potentially avoid SELECT FILE
-//
-// 3.5.2 READ BINARY
-// The support of the READ BINARY command with an odd INS byte by an eMRTD is CONDITIONAL. The eMRTD
-// SHALL support this command variant if it supports data groups with 32 768 bytes or more.
+// firstExtendedOffset is the first file offset that requires extended offset addressing.
+// READ BINARY B0 has a 15-bit offset because the high bit of P1 selects short EF addressing.
+const firstExtendedOffset = 0x8000
 
 // TODO - review and align with 9303 p10.. 3.6 Command Formats and Parameter Options (LDS1 and LDS2)
 
+// NfcSession sends commands to the chip over a Transceiver, applying secure messaging once
+// it has been set, and records every exchange in an ApduLog. It is not safe for concurrent
+// use.
 type NfcSession struct {
 	transceiver          Transceiver
 	sm                   SecureMessenger
@@ -60,6 +65,8 @@ type NfcSession struct {
 	lastApduLogEntry     *ApduLogEntry
 }
 
+// NewNfcSession returns a session over transceiver with no secure messaging, an Le of 256
+// and the default file read limits (READ_FILE_MAX_TLV_LENGTH and READ_FILE_MAX_CHUNKS).
 func NewNfcSession(transceiver Transceiver) *NfcSession {
 	var nfc NfcSession
 	nfc.transceiver = transceiver
@@ -71,26 +78,37 @@ func NewNfcSession(transceiver Transceiver) *NfcSession {
 	return &nfc
 }
 
+// SetSecureMessaging sets the secure messaging applied to all later commands. A nil sm sends
+// commands unprotected.
 func (nfc *NfcSession) SetSecureMessaging(sm SecureMessenger) {
 	nfc.sm = sm
 }
 
+// SM returns the current secure messaging, or nil if none has been set.
 func (nfc *NfcSession) SM() SecureMessenger {
 	return nfc.sm
 }
 
+// SetMaxLe sets the maximum Le used for READ BINARY chunks and authentication commands.
+// Values above 256 require extended length support; the session falls back to smaller
+// values if the chip rejects them.
 func (nfc *NfcSession) SetMaxLe(value int) {
 	nfc.maxLe = value
 }
 
+// ApduLog returns the log of all APDUs exchanged in the session.
 func (nfc *NfcSession) ApduLog() *ApduLog {
 	return nfc.apduLog
 }
 
+// LastApdu returns the log entry of the most recent APDU exchange, or nil if none has been
+// logged.
 func (nfc *NfcSession) LastApdu() *ApduLogEntry {
 	return nfc.lastApduLogEntry
 }
 
+// GetChallenge sends GET CHALLENGE and returns the chip's random challenge. It returns an
+// error if the status is not 9000 or the challenge is not exactly length bytes.
 func (nfc *NfcSession) GetChallenge(length int) (out []byte, err error) {
 	slog.Debug("GetChallenge", "length", length)
 
@@ -112,6 +130,9 @@ func (nfc *NfcSession) GetChallenge(length int) (out []byte, err error) {
 	return rapdu.Data, nil
 }
 
+// InternalAuthenticate sends INTERNAL AUTHENTICATE with data (as used by Active
+// Authentication) and returns the response data. If the chip rejects an extended Le the
+// command is resent once with a short Le. It returns an error if the status is not 9000.
 func (nfc *NfcSession) InternalAuthenticate(data []byte) (out []byte, err error) {
 	var rApdu *RApdu
 
@@ -136,6 +157,9 @@ func (nfc *NfcSession) InternalAuthenticate(data []byte) (out []byte, err error)
 	return out, nil
 }
 
+// ExternalAuthenticate sends EXTERNAL AUTHENTICATE with data and Le le (as used by BAC) and
+// returns the response data. It returns an error if the status is not 9000 or the response
+// is not exactly le bytes.
 func (nfc *NfcSession) ExternalAuthenticate(data []byte, le int) (out []byte, err error) {
 	slog.Debug("ExternalAuthenticate", "data", utils.BytesToHex(data), "le", le)
 
@@ -152,11 +176,13 @@ func (nfc *NfcSession) ExternalAuthenticate(data []byte, le int) (out []byte, er
 		return nil, fmt.Errorf("[ExternalAuthenticate] Incorrect length (exp:%d, act:%d)", le, len(rapdu.Data))
 	}
 
-	slog.Debug("ExternalAuthenticate", "out", utils.BytesToHex(rapdu.Data))
-
 	return rapdu.Data, nil
 }
 
+// GeneralAuthenticate sends GENERAL AUTHENTICATE with data (as used by PACE and Chip
+// Authentication) and returns the response data. commandChaining sets CLA to 0x10 to mark
+// all but the last command of a chain. It returns an error if the status is not 9000, and
+// an error wrapping ErrExtendedLeRejected if the chip rejects an extended Le.
 func (nfc *NfcSession) GeneralAuthenticate(commandChaining bool, data []byte) ([]byte, error) {
 	slog.Debug("GeneralAuthenticate", "cmdChaining", commandChaining, "data", utils.BytesToHex(data))
 
@@ -170,7 +196,7 @@ func (nfc *NfcSession) GeneralAuthenticate(commandChaining bool, data []byte) ([
 		return nil, fmt.Errorf("[GeneralAuthenticate] DoAPDU error: %w", err)
 	}
 
-	slog.Debug("GeneralAuthenticate", "rApdu", rApdu.String())
+	slog.Debug("GeneralAuthenticate", "status", fmt.Sprintf("%04x", rApdu.Status), "dataLen", len(rApdu.Data))
 
 	if !rApdu.IsSuccess() {
 		return nil, fmt.Errorf("[GeneralAuthenticate] DoAPDU bad rApdu status: %x", rApdu.Status)
@@ -188,7 +214,7 @@ func (nfc *NfcSession) GeneralAuthenticate(commandChaining bool, data []byte) ([
 // fallback (readWithFallback) and the chip may still support extended reads.
 //
 // NB not used for an always-short Le, as e.g. DH-based PACE responses can exceed 256 bytes.
-func (nfc *NfcSession) doAuthAPDU(cla byte, ins byte, data []byte, desc string) (*RApdu, error) {
+func (nfc *NfcSession) doAuthAPDU(cla, ins byte, data []byte, desc string) (*RApdu, error) {
 	le := nfc.maxLe
 	if nfc.authShortLe {
 		le = min(le, authShortLe)
@@ -205,16 +231,49 @@ func (nfc *NfcSession) doAuthAPDU(cla byte, ins byte, data []byte, desc string) 
 	return nil, fmt.Errorf("[doAuthAPDU] %s: %w", desc, ErrExtendedLeRejected)
 }
 
-func (nfc *NfcSession) MseSetAT(p1 uint8, p2 uint8, data []byte) (err error) {
+// Command names carried by StatusError.Command.
+const (
+	CmdMseSetAT  = "MSE:Set AT"
+	CmdMseSetKAT = "MSE:Set KAT"
+)
+
+// StatusError reports a command that reached the chip and was refused with a status word
+// other than 9000. It is currently returned by MseSetAT and MseSetKAT. Transport and secure
+// messaging failures are not StatusErrors, so callers can use errors.As to tell a refusal
+// by the chip apart from a broken exchange.
+type StatusError struct {
+	Command string // e.g. "MSE:Set AT"
+	Status  uint16
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("%s failed (Status:%x)", e.Command, e.Status)
+}
+
+// MseSetAT sends MSE:Set AT (MANAGE SECURITY ENVIRONMENT with P2 A4) with the given P1 and
+// data, e.g. P1 C1 to select PACE or 41 to select Chip Authentication. It returns a
+// *StatusError if the chip answers with a status other than 9000. Send only P2 A4: the error
+// names MSE:Set AT (CmdMseSetAT) whatever P2 was sent.
+func (nfc *NfcSession) MseSetAT(p1, p2 uint8, data []byte) error {
+	return nfc.mseSet(CmdMseSetAT, "MseSetAT", p1, p2, data)
+}
+
+// MseSetKAT sends MSE:Set KAT (P1/P2 41A6), which sets the key agreement template for
+// Chip Authentication in 3DES mode. It returns a *StatusError if the chip answers with a
+// status other than 9000.
+func (nfc *NfcSession) MseSetKAT(data []byte) error {
+	return nfc.mseSet(CmdMseSetKAT, "MseSetKAT", 0x41, 0xA6, data)
+}
+
+func (nfc *NfcSession) mseSet(command, caller string, p1, p2 uint8, data []byte) error {
 	cApdu := NewCApdu(0x00, INS_MANAGE_SE, p1, p2, data, 0)
 
-	var rApdu *RApdu
-	rApdu, err = nfc.DoAPDU(cApdu, fmt.Sprintf("MSE:Set AT (p1:%02x,p2:%02x)", p1, p2))
+	rApdu, err := nfc.DoAPDU(cApdu, fmt.Sprintf("%s (p1:%02x,p2:%02x)", command, p1, p2))
 	if err != nil {
-		return fmt.Errorf("[MseSetAT] DoAPDU error: %w", err)
+		return fmt.Errorf("[%s] DoAPDU error: %w", caller, err)
 	}
 	if !rApdu.IsSuccess() {
-		return fmt.Errorf("MSE:Set AT failed (Status:%x)", rApdu.Status)
+		return &StatusError{Command: command, Status: rApdu.Status}
 	}
 
 	return nil
@@ -289,6 +348,9 @@ func (nfc *NfcSession) SelectEF(fileId uint16) (selected bool, err error) {
 	return true, nil
 }
 
+// SelectAid selects the application aid (SELECT with P1 0x04, no response data). It returns
+// false and no error if the chip answers 6A82 (not found), and an error for any other
+// non-9000 status.
 func (nfc *NfcSession) SelectAid(aid []byte) (selected bool, err error) {
 	slog.Debug("SelectAid", "aid", utils.BytesToHex(aid))
 
@@ -308,11 +370,18 @@ func (nfc *NfcSession) SelectAid(aid []byte) (selected bool, err error) {
 	return true, nil
 }
 
-// NB may not return requested length
+// ReadBinaryFromOffset reads up to length file bytes from the selected EF.
+// At offsets of 32,768 bytes and above, it uses extended offset addressing
+// (READ BINARY B1 with the offset in DO54, per ICAO Doc 9303-10 §3.6.6).
+// B1 can use a short Le even at a large offset.
+// It can return a short chunk at the offset boundary or to fit the response in Le.
 func (nfc *NfcSession) ReadBinaryFromOffset(offset, length int) ([]byte, error) {
 	slog.Debug("ReadBinaryFromOffset", "offset", offset, "length", length)
 
-	var capdu *CApdu = NewCApdu(0x00, INS_READ_BINARY, byte(offset/256), byte(offset%256), nil, length)
+	capdu, err := nfc.readBinaryCommand(offset, length)
+	if err != nil {
+		return nil, err
+	}
 
 	rapdu, err := nfc.DoAPDU(capdu, fmt.Sprintf("Read Binary (offset:%d, length:%d)", offset, length))
 	if err != nil {
@@ -323,12 +392,36 @@ func (nfc *NfcSession) ReadBinaryFromOffset(offset, length int) ([]byte, error) 
 		return nil, fmt.Errorf("[ReadBinaryFromOffset] Invalid status (offset:%d,length:%d):%X", offset, length, rapdu.Status)
 	}
 
-	if len(rapdu.Data) > length {
-		// more data than requested, possible abuse
-		return nil, fmt.Errorf("[ReadBinaryFromOffset] More data than requested (act:%1d, req:%1d)", len(rapdu.Data), length)
+	if len(rapdu.Data) > capdu.le {
+		return nil, fmt.Errorf("[ReadBinaryFromOffset] More data than requested (act:%d, req:%d)", len(rapdu.Data), capdu.le)
 	}
-
+	if capdu.ins == INS_READ_BINARY_ODD {
+		return tlv.UnwrapTag(0x53, rapdu.Data)
+	}
 	return rapdu.Data, nil
+}
+
+func (nfc *NfcSession) readBinaryCommand(offset, length int) (*CApdu, error) {
+	if offset < 0 || length < 1 || length > 65536 {
+		return nil, fmt.Errorf("[ReadBinaryFromOffset] invalid offset %d or length %d", offset, length)
+	}
+	if offset < firstExtendedOffset {
+		// Some chips only allow B0 below the boundary (ICAO Doc 9303-10 §3.6.6).
+		le := min(length, firstExtendedOffset-offset)
+		return NewCApdu(0, INS_READ_BINARY, byte(offset>>8), byte(offset), nil, le), nil
+	}
+	if nfc.maxLe < 3 {
+		return nil, fmt.Errorf("[ReadBinaryFromOffset] Le %d cannot hold a nonempty DO53", nfc.maxLe)
+	}
+	// Le includes the DO53 tag and BER length, even for the final partial chunk.
+	le := min(length+1+len(tlv.TlvLength(length).Encode()), nfc.maxLe, 65536)
+	offsetBytes := bytes.TrimLeft(utils.UInt64ToBytes(uint64(offset)), "\x00")
+	commandData := tlv.NewTlvSimpleNode(0x54, offsetBytes).Encode()
+	cmd := NewCApdu(0, INS_READ_BINARY_ODD, 0, 0, commandData, le)
+	if nfc.sm != nil {
+		cmd.le = min(le, maxOddReadPlaintext(calcSmLe(cmd)))
+	}
+	return cmd, nil
 }
 
 // returns: file contents OR nil if file not found
@@ -363,13 +456,11 @@ func (nfc *NfcSession) ReadFile(fileId uint16) (fileData []byte, err error) {
 		if err := nfc.readFileRemainder(fileBuf, totalBytes); err != nil {
 			return nil, err
 		}
-
-		fileData = bytes.Clone(fileBuf.Bytes())
-
-		if len(fileData) != totalBytes {
-			return nil, fmt.Errorf("[ReadFile] Data read differs to expected length (exp:%d, act:%d)", totalBytes, len(fileData))
-		}
 	}
+	if fileBuf.Len() != totalBytes {
+		return nil, fmt.Errorf("[ReadFile] Data read differs to expected length (exp:%d, act:%d)", totalBytes, fileBuf.Len())
+	}
+	fileData = fileBuf.Bytes()
 
 	// Length only: file data holds the holder's personal data (DG1 MRZ, DG2 face, DG11...).
 	slog.Debug("ReadFile", "fileId", fileId, "length", len(fileData))
@@ -393,10 +484,8 @@ func (nfc *NfcSession) readFileTotalLength(fileHeader []byte) (int, error) {
 		return 0, fmt.Errorf("[ReadFile] TLV length exceeds permitted maximum (len:%1d, max:%1d)", tmpTlvLength, nfc.readFileMaxTlvLength)
 	}
 
-	totalBytes := int(tmpTlvLength)
-	totalBytes += 4 - tmpBuf.Len()
-
-	return totalBytes, nil
+	headerLength := len(fileHeader) - tmpBuf.Len()
+	return headerLength + int(tmpTlvLength), nil
 }
 
 // reads chunks from the file into fileBuf (which already holds the 4-byte
@@ -483,6 +572,10 @@ func (nfc *NfcSession) readWithFallback(offset, remaining, maxReadAmount int) ([
 	return nil, maxReadAmount, err
 }
 
+// DoAPDU sends cApdu, protected with secure messaging if set, and returns the (unprotected)
+// R-APDU, logging the exchange under desc. It returns an error if the response is shorter
+// than 2 bytes or secure messaging fails, but not for a non-9000 status, which callers must
+// check.
 func (nfc *NfcSession) DoAPDU(cApdu *CApdu, desc string) (rApdu *RApdu, err error) {
 	var apduLogEntry *ApduLogEntry
 
@@ -493,20 +586,20 @@ func (nfc *NfcSession) DoAPDU(cApdu *CApdu, desc string) (rApdu *RApdu, err erro
 
 		var encCApdu *CApdu
 		if encCApdu, err = nfc.sm.Encode(cApdu); err != nil {
-			return nil, fmt.Errorf("DoAPDU] SM.Encode error: %w", err)
+			return nil, fmt.Errorf("[DoAPDU] SM.Encode error: %w", err)
 		}
 
 		var encRApdu *RApdu
 		var apduLogEntryChild *ApduLogEntry
 		encRApdu, apduLogEntryChild, err = nfc.doTransceive(encCApdu, desc)
 		if err != nil {
-			return nil, fmt.Errorf("DoAPDU] doTransceive error: %w", err)
+			return nil, fmt.Errorf("[DoAPDU] doTransceive error: %w", err)
 		}
 		apduLogEntry.SetChild(apduLogEntryChild)
 
 		rApdu, err = nfc.sm.Decode(encRApdu.Encode())
 		if err != nil {
-			return nil, fmt.Errorf("DoAPDU] SM.Decode error: %w", err)
+			return nil, fmt.Errorf("[DoAPDU] SM.Decode error: %w", err)
 		}
 
 		apduLogEntry.Finalise(rApdu.Encode())

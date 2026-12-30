@@ -3,8 +3,16 @@ package document
 import (
 	"bytes"
 	_ "embed" // Import for loading test files
+	"encoding/asn1"
+	"encoding/binary"
+	"errors"
+	"io"
+	"os"
+	"strings"
 	"testing"
 
+	"github.com/gmrtd/gmrtd/document/iso39794"
+	"github.com/gmrtd/gmrtd/tlv"
 	"github.com/gmrtd/gmrtd/utils"
 )
 
@@ -148,5 +156,253 @@ func TestNewDG2MandFields39794(t *testing.T) {
 	// verify that the photo matches the reference data
 	if !bytes.Equal(doc.Mf.Lds1.Dg2.Images[0].Image, dg2MandFields39794Face) {
 		t.Fatalf("DG2 photo differs to expected")
+	}
+}
+
+func TestNewDG2MultipleBiometricTemplates(t *testing.T) {
+	group := tlv.NewTlvConstructedNode(0x7F61).AddChild(tlv.NewTlvSimpleNode(0x02, []byte{2}))
+	var want [][]byte
+	for _, data := range [][]byte{sampleDg2Bytes, dg2AllFields39794} {
+		single, err := NewDG2(data)
+		if err != nil || single == nil || len(single.Images) != 1 {
+			t.Fatalf("expected a single-image fixture: %v", err)
+		}
+		want = append(want, single.Images[0].Image)
+		nodes, err := tlv.Decode(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		group.AddChild(nodes.NodeByTag(DG2Tag).NodeByTag(0x7F61).NodeByTag(0x7F60))
+	}
+	if bytes.Equal(want[0], want[1]) {
+		t.Fatal("fixtures must contain distinct images")
+	}
+	got, err := NewDG2(tlv.NewTlvConstructedNode(DG2Tag).AddChild(group).Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.BITs) != 2 || got.BITs[0].BDB.Iso19794 == nil || got.BITs[1].BDB.Iso39794 == nil {
+		t.Fatal("expected both templates in file order")
+	}
+	if len(got.Images) != len(want) {
+		t.Fatalf("got %d images from two templates, want %d", len(got.Images), len(want))
+	}
+	for i, image := range got.Images {
+		if !bytes.Equal(image.Image, want[i]) {
+			t.Errorf("image %d differs from its source template", i)
+		}
+	}
+}
+
+// dg2WithRepresentations preserves the ICAO fixture's biometric header and version,
+// varying the representations inside its single template.
+func dg2WithRepresentations(t *testing.T, images [][]byte) []byte {
+	t.Helper()
+	nodes := tlv.MustDecode(dg2MandFields39794)
+	template := nodes.NodeByTag(DG2Tag).NodeByTag(0x7F61).NodeByTag(0x7F60)
+	block := template.NodeByTag(0x7F2E)
+	var face iso39794.ISO39794_5_AP
+	if _, err := asn1.UnmarshalWithParams(block.Value(), &face, "tag:1"); err != nil {
+		t.Fatal(err)
+	}
+	reference := face.FaceImageDataBlock.RepresentationBlocks[0]
+	face.FaceImageDataBlock.RepresentationBlocks = nil
+	for i, data := range images {
+		rep := reference
+		rep.RepresentationId = i
+		rep.ImageRepresentation.Base.ImageRepresentation2DBlock.RepresentationData2D = data
+		face.FaceImageDataBlock.RepresentationBlocks = append(face.FaceImageDataBlock.RepresentationBlocks, rep)
+	}
+	raw, err := asn1.MarshalWithParams(face, "tag:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	block.Children()[0] = tlv.MustDecode(raw).NodeByTag(0xA1)
+	return nodes.Encode()
+}
+
+func TestNewDG2FaceRepresentations(t *testing.T) {
+	jpeg, err := os.ReadFile("iso19794/test_data/ISO19794_Test1_Face.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jp2 := dg2MandFields39794Face
+	for _, tc := range []struct {
+		name    string
+		images  [][]byte
+		wantErr string
+	}{
+		{"empty", nil, "representation block"},
+		{"single", [][]byte{jp2}, ""},
+		{"multiple in file order", [][]byte{jp2, jpeg}, ""},
+		{"unrecognised second image", [][]byte{jp2, {0x42}}, "Unknown image type"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dg, err := NewDG2(dg2WithRepresentations(t, tc.images))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || dg != nil {
+					t.Fatalf("expected nil DG2 and %q, got DG2 present=%t, err=%v", tc.wantErr, dg != nil, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(dg.BITs) != 1 || len(dg.Images) != len(tc.images) {
+				t.Fatalf("got %d templates, %d images; want one template, %d images", len(dg.BITs), len(dg.Images), len(tc.images))
+			}
+			for i, want := range tc.images {
+				if !bytes.Equal(dg.Images[i].Image, want) {
+					t.Errorf("image %d differs from the encoded representation", i)
+				}
+			}
+		})
+	}
+}
+
+func TestNewDG2MultipleFacesInISO19794Record(t *testing.T) {
+	ukExport, err := os.ReadFile("../verifier/testdata/GBR-099250692.gmrtd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uk, _, err := UnmarshalVerifiableDoc(ukExport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample, err := NewDG2(sampleDg2Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := func(dg *DG2) tlv.TlvNode {
+		t.Helper()
+		if dg == nil || len(dg.BITs) != 1 || len(dg.Images) != 1 {
+			t.Fatal("expected a single-face DG2 fixture")
+		}
+		return tlv.MustDecode(dg.RawData).NodeByTag(DG2Tag).NodeByTag(0x7F61).NodeByTag(0x7F60)
+	}
+	first := template(sample)
+	second := template(uk.Mf.Lds1.Dg2)
+	want := [][]byte{sample.Images[0].Image, uk.Mf.Lds1.Dg2.Images[0].Image}
+	if bytes.Equal(want[0], want[1]) {
+		t.Fatal("expected distinct fixture images")
+	}
+	// Both fixtures carry one face. Keep their face headers and image bytes under one record header.
+	const headerLen = 14
+	record := bytes.Clone(first.NodeByTag(0x5F2E).Value())
+	record = append(record, second.NodeByTag(0x5F2E).Value()[headerLen:]...)
+	binary.BigEndian.PutUint16(record[12:14], 2)
+	encodeDG2 := func(record []byte) []byte {
+		// Keep the outer length accurate even when the final face is incomplete. Work on a copy:
+		// a truncated record shares the full record's header bytes.
+		record = bytes.Clone(record)
+		binary.BigEndian.PutUint32(record[8:12], uint32(len(record)))
+		bit := tlv.NewTlvConstructedNode(0x7F60).AddChild(first.NodeByTag(0xA1)).AddChild(tlv.NewTlvSimpleNode(0x5F2E, record))
+		group := tlv.NewTlvConstructedNode(0x7F61).AddChild(tlv.NewTlvSimpleNode(0x02, []byte{1})).AddChild(bit)
+		return tlv.NewTlvConstructedNode(DG2Tag).AddChild(group).Encode()
+	}
+
+	dg, err := NewDG2(encodeDG2(record))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dg.BITs) != 1 || len(dg.Images) != len(want) {
+		t.Fatalf("got %d templates and %d images, want one template and two images", len(dg.BITs), len(dg.Images))
+	}
+	for i, image := range want {
+		if !bytes.Equal(dg.Images[i].Image, image) {
+			t.Errorf("image %d differs from its source", i)
+		}
+	}
+	dg, err = NewDG2(encodeDG2(record[:len(record)-1]))
+	if dg != nil || err == nil || !strings.Contains(err.Error(), "Image Size") {
+		t.Fatalf("expected rejection of incomplete final image, got DG2 present=%t, err=%v", dg != nil, err)
+	}
+}
+
+func TestNewDG2RejectsInvalidSecondISO19794Template(t *testing.T) {
+	first := tlv.MustDecode(sampleDg2Bytes).NodeByTag(DG2Tag).NodeByTag(0x7F61).NodeByTag(0x7F60)
+	record := first.NodeByTag(0x5F2E).Value()
+	second := tlv.NewTlvConstructedNode(0x7F60).
+		AddChild(first.NodeByTag(0xA1)).
+		AddChild(tlv.NewTlvSimpleNode(0x5F2E, record[:4])) // only the format identifier
+	group := tlv.NewTlvConstructedNode(0x7F61).
+		AddChild(tlv.NewTlvSimpleNode(0x02, []byte{2})).
+		AddChild(first).AddChild(second)
+
+	dg2, err := NewDG2(tlv.NewTlvConstructedNode(DG2Tag).AddChild(group).Encode())
+	if dg2 != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected nil DG2 and truncated face record error, got DG2 present=%t, err=%v", dg2 != nil, err)
+	}
+}
+
+func TestNewDG2RejectsIncompleteSecondTemplate(t *testing.T) {
+	first := tlv.MustDecode(sampleDg2Bytes).NodeByTag(DG2Tag).NodeByTag(0x7F61).NodeByTag(0x7F60)
+	for _, tc := range []struct {
+		name      string
+		remaining tlv.TlvTag
+		wantErr   string
+	}{
+		{"missing biometric header", 0x5F2E, "Incorrect BHT tag"},
+		{"missing biometric data block", 0xA1, "DG2 must have tag 5F2E or 7F2E"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			second := tlv.NewTlvConstructedNode(0x7F60).AddChild(first.NodeByTag(tc.remaining))
+			group := tlv.NewTlvConstructedNode(0x7F61).
+				AddChild(tlv.NewTlvSimpleNode(0x02, []byte{2})).
+				AddChild(first).AddChild(second)
+			dg, err := NewDG2(tlv.NewTlvConstructedNode(DG2Tag).AddChild(group).Encode())
+			if dg != nil || err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected nil DG2 and %q, got DG2 present=%t, err=%v", tc.wantErr, dg != nil, err)
+			}
+		})
+	}
+}
+
+func TestNewDG2TemplateCountBoundaries(t *testing.T) {
+	template := tlv.MustDecode(sampleDg2Bytes).NodeByTag(DG2Tag).NodeByTag(0x7F61).NodeByTag(0x7F60)
+	for _, tc := range []struct {
+		name    string
+		count   byte
+		wantErr bool
+	}{
+		{"zero", 0, true},
+		{"nine", 9, false},
+		{"ten", 10, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := tlv.NewTlvConstructedNode(0x7F61).AddChild(tlv.NewTlvSimpleNode(0x02, []byte{tc.count}))
+			for range tc.count {
+				group.AddChild(template)
+			}
+			dg, err := NewDG2(tlv.NewTlvConstructedNode(DG2Tag).AddChild(group).Encode())
+			if tc.wantErr {
+				if dg != nil || err == nil || !strings.Contains(err.Error(), "must be 1-9") {
+					t.Fatalf("expected template count rejection, got DG2 present=%t, err=%v", dg != nil, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(dg.BITs) != 9 || len(dg.Images) != 9 {
+				t.Errorf("decoded %d templates and %d images, want nine of each", len(dg.BITs), len(dg.Images))
+			}
+		})
+	}
+}
+
+// The template count must be one byte: a longer value could otherwise wrap into the 1-9 range.
+func TestNewDG2RejectsMultiByteTemplateCount(t *testing.T) {
+	template := tlv.MustDecode(sampleDg2Bytes).NodeByTag(DG2Tag).NodeByTag(0x7F61).NodeByTag(0x7F60)
+	for _, count := range []string{"0001", "010000000000000001"} {
+		t.Run(count, func(t *testing.T) {
+			group := tlv.NewTlvConstructedNode(0x7F61).
+				AddChild(tlv.NewTlvSimpleNode(0x02, utils.HexToBytes(count))).
+				AddChild(template)
+			dg, err := NewDG2(tlv.NewTlvConstructedNode(DG2Tag).AddChild(group).Encode())
+			if dg != nil || err == nil || !strings.Contains(err.Error(), "must be 1 byte") {
+				t.Fatalf("expected a count length error and nil DG2, got DG2 present=%t, err=%v", dg != nil, err)
+			}
+		})
 	}
 }

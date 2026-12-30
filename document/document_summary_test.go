@@ -2,6 +2,7 @@ package document
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,6 +35,15 @@ func TestResolveCountryGermanySpecialCase(t *testing.T) {
 func TestResolveCountryUnresolvable(t *testing.T) {
 	if _, err := ResolveCountry("UTO"); err == nil {
 		t.Error("expected error for unresolvable (fictitious) country code")
+	}
+}
+
+// The code comes from DG1, so the error quotes it rather than passing control characters on to
+// whatever displays the error.
+func TestResolveCountryQuotesCode(t *testing.T) {
+	_, err := ResolveCountry("\x1b[2J")
+	if err == nil || strings.ContainsRune(err.Error(), 0x1b) || !strings.Contains(err.Error(), `"\x1b[2J"`) {
+		t.Errorf("expected the code quoted in the error, got %q", err)
 	}
 }
 
@@ -407,5 +417,36 @@ func TestSummaryIdentityAttributesStillPopulatedWhenNotTrusted(t *testing.T) {
 	}
 	if summary.IdentityAttributes.DocumentNumber != "D23145890" {
 		t.Errorf("IdentityAttributes.DocumentNumber = %q", summary.IdentityAttributes.DocumentNumber)
+	}
+}
+
+func TestSummaryPreservesUnknownMRZExpiry(t *testing.T) {
+	var doc DocumentEx
+	doc.Document.Mf.Lds1.Dg1 = &DG1{Mrz: &mrz.MRZ{DateOfExpiry: "999999"}}
+	attrs := doc.Summary().IdentityAttributes
+	if attrs == nil {
+		t.Fatal("summary missing identity attributes")
+	}
+	if attrs.DateOfExpiry != "999999" || attrs.DateOfExpiryMrzRaw != "999999" || attrs.Expired != nil {
+		t.Errorf("expiry = %q, raw = %q, expired = %v; want 999999, 999999 and nil", attrs.DateOfExpiry, attrs.DateOfExpiryMrzRaw, attrs.Expired)
+	}
+}
+
+func TestCalculateAgeAtBirthday(t *testing.T) {
+	birth := time.Date(2000, time.June, 15, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		month     time.Month
+		day, want int
+	}{
+		{time.May, 31, 17},
+		{time.June, 14, 17},
+		{time.June, 15, 18},
+		{time.June, 16, 18},
+		{time.July, 1, 18},
+	} {
+		now := time.Date(2018, tc.month, tc.day, 0, 0, 0, 0, time.UTC)
+		if got := calculateAge(birth, now); got != tc.want {
+			t.Errorf("age on %s = %d, want %d", now.Format(time.DateOnly), got, tc.want)
+		}
 	}
 }

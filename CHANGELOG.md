@@ -1,5 +1,189 @@
 # Changelog
 
+## [1.17.0](https://github.com/gmrtd/gmrtd/compare/v1.16.0...v1.17.0) (2026-12-30)
+
+
+### Features
+
+* **csca:** update to latest NL CSCA master-list, dated 21/12/2026 (fixes [#690](https://github.com/gmrtd/gmrtd/issues/690)) ([#691](https://github.com/gmrtd/gmrtd/issues/691)) ([62223b5](https://github.com/gmrtd/gmrtd/commit/62223b53c882a7de0169acb99e1a24fcd761f520))
+
+## [1.16.0](https://github.com/gmrtd/gmrtd/compare/v1.15.0...v1.16.0) (2026-12-30)
+
+
+### Features
+
+* detect documents signed with a known compromised key ([#687](https://github.com/gmrtd/gmrtd/issues/687)) ([e44e13d](https://github.com/gmrtd/gmrtd/commit/e44e13dfa38c6bf9b89ca9bbf9d85bf86ae24574))
+
+## [1.15.0](https://github.com/gmrtd/gmrtd/compare/v1.14.0...v1.15.0) (2026-12-25)
+
+
+### Features
+
+* **mobile:** ship one Android AAR for 32-bit and 16 KB 64-bit ABIs ([#681](https://github.com/gmrtd/gmrtd/issues/681)) ([f5477b3](https://github.com/gmrtd/gmrtd/commit/f5477b364751c4dc628b1f0600a7db7ced4aa977))
+
+
+### Bug Fixes
+
+* **mobile:** find the NDK's llvm-readelf when verifying the Android AAR ([#683](https://github.com/gmrtd/gmrtd/issues/683)) ([a9a2b3b](https://github.com/gmrtd/gmrtd/commit/a9a2b3b56f7283318d7e25520b91126f65c8e901))
+
+## [1.14.0](https://github.com/gmrtd/gmrtd/compare/v1.13.0...v1.14.0) (2026-12-24)
+
+
+### Features
+
+* **activeauth:** use the hash declared in DG14 for ECDSA ([#679](https://github.com/gmrtd/gmrtd/issues/679)) ([fdbfe05](https://github.com/gmrtd/gmrtd/commit/fdbfe05d83b143521a7f1644486ae4210689e6b7))
+
+## [1.13.0](https://github.com/gmrtd/gmrtd/compare/v1.12.1...v1.13.0) (2026-12-23)
+
+
+### Features
+
+* add cryptoutils.Curve and move off the deprecated crypto/elliptic API ([#674](https://github.com/gmrtd/gmrtd/issues/674)) ([4602562](https://github.com/gmrtd/gmrtd/commit/4602562b382e5f56cac3a949810baaf276ff58ce))
+
+## [1.12.1](https://github.com/gmrtd/gmrtd/compare/v1.12.0...v1.12.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* replace the Brainpool dependency with an in-repo implementation ([#669](https://github.com/gmrtd/gmrtd/issues/669)) ([ef3e9eb](https://github.com/gmrtd/gmrtd/commit/ef3e9ebddcd3a6eb560b15420c5bdaa7cf355d73))
+
+## [1.12.0](https://github.com/gmrtd/gmrtd/compare/v1.11.10...v1.12.0) (2026-12-21)
+
+
+### Features
+
+* **csca:** update to latest DE CSCA master-list, dated 03/12/2026 ([#666](https://github.com/gmrtd/gmrtd/issues/666)) ([b9dcde6](https://github.com/gmrtd/gmrtd/commit/b9dcde639c4e43af6eee08fb311eb242ccf1a499))
+
+## [1.11.10](https://github.com/gmrtd/gmrtd/compare/v1.11.9...v1.11.10) (2026-12-19)
+
+
+### Bug Fixes
+
+* bound the cost of verifying and summarising signed data ([#661](https://github.com/gmrtd/gmrtd/issues/661)) ([139fc53](https://github.com/gmrtd/gmrtd/commit/139fc53ea81044c43f837ba8030891a4923ddead))
+* remove the ECDSA curve retry and bound costs of hostile input ([#662](https://github.com/gmrtd/gmrtd/issues/662)) ([4857ea1](https://github.com/gmrtd/gmrtd/commit/4857ea138048fd176b9394c7a047bb584041ab96))
+
+## [1.11.9](https://github.com/gmrtd/gmrtd/compare/v1.11.8...v1.11.9) (2026-12-18)
+
+
+### Bug Fixes
+
+* **chipauth:** send key ID 0 as 00 and refuse negative key IDs ([#658](https://github.com/gmrtd/gmrtd/issues/658)) ([c2f297e](https://github.com/gmrtd/gmrtd/commit/c2f297edb258b1be5f7c2612f467b4d1f9809afe))
+
+## [1.11.8](https://github.com/gmrtd/gmrtd/compare/v1.11.7...v1.11.8) (2026-12-16)
+
+
+### Bug Fixes
+
+* **chipauth:** don't report a broken MSE:Set KAT fallback as a refusal ([#656](https://github.com/gmrtd/gmrtd/issues/656)) ([ad65cce](https://github.com/gmrtd/gmrtd/commit/ad65cce0e6d54690c056251d0832a12a61cb89ef))
+* **chipauth:** fall back to MSE:Set KAT when a 3DES chip refuses MSE:Set AT ([#653](https://github.com/gmrtd/gmrtd/issues/653)) ([e7f3b59](https://github.com/gmrtd/gmrtd/commit/e7f3b5954935e60629df38b4b50ae4aebb5fdf2e))
+
+## [1.11.7](https://github.com/gmrtd/gmrtd/compare/v1.11.6...v1.11.7) (2026-12-14)
+
+
+### Bug Fixes
+
+* **reader:** stop clones hiding PACE-CAM from RequireAuthenticDocument ([#648](https://github.com/gmrtd/gmrtd/issues/648)) ([d40eb4f](https://github.com/gmrtd/gmrtd/commit/d40eb4ff3c3c88f0417b81a73f631566c32c57f2))
+
+## [1.11.6](https://github.com/gmrtd/gmrtd/compare/v1.11.5...v1.11.6) (2026-12-12)
+
+
+### Bug Fixes
+
+* don't trust documents missing data groups that EF.SOD lists ([#649](https://github.com/gmrtd/gmrtd/issues/649)) ([1ef2055](https://github.com/gmrtd/gmrtd/commit/1ef2055468b28d240d501cd5b8508ccf1b920d0d))
+
+## [1.11.5](https://github.com/gmrtd/gmrtd/compare/v1.11.4...v1.11.5) (2026-12-12)
+
+
+### Bug Fixes
+
+* bound resource use in offline document verification ([#646](https://github.com/gmrtd/gmrtd/issues/646)) ([cf84c52](https://github.com/gmrtd/gmrtd/commit/cf84c521c927594085123464f28be3f78deafcdd))
+
+## [1.11.4](https://github.com/gmrtd/gmrtd/compare/v1.11.3...v1.11.4) (2026-11-29)
+
+
+### Bug Fixes
+
+* allow mobile status callbacks to read completed results ([#642](https://github.com/gmrtd/gmrtd/issues/642)) ([2b2365e](https://github.com/gmrtd/gmrtd/commit/2b2365ef3ea47e4f8c7747601c08b97932109f80))
+* enforce RSA-PSS signature parameters in CMS and certificates ([#640](https://github.com/gmrtd/gmrtd/issues/640)) ([83adcc1](https://github.com/gmrtd/gmrtd/commit/83adcc1233689fa35da614cfd49a7105ebecb110))
+* omit trailing TLV payloads from decoder errors ([#641](https://github.com/gmrtd/gmrtd/issues/641)) ([60d4843](https://github.com/gmrtd/gmrtd/commit/60d484392a06de260676672e4f0d4450868f1864))
+* reject Document Signer certificates that carry an extended key usage ([#638](https://github.com/gmrtd/gmrtd/issues/638)) ([6535911](https://github.com/gmrtd/gmrtd/commit/65359111bb0f58ee06f4c23db87e9d4f6a9980b4))
+* use extended offsets for large LDS file reads ([#643](https://github.com/gmrtd/gmrtd/issues/643)) ([41862d7](https://github.com/gmrtd/gmrtd/commit/41862d739de8902911171339f81a0ceeba0ab221))
+
+## [1.11.3](https://github.com/gmrtd/gmrtd/compare/v1.11.2...v1.11.3) (2026-11-28)
+
+
+### Bug Fixes
+
+* accept the Doc 9303 id-EFDIR arc and encode extended Lc correctly ([#635](https://github.com/gmrtd/gmrtd/issues/635)) ([7772561](https://github.com/gmrtd/gmrtd/commit/7772561b48aee5b07617eba3076ead0a0b094b3c))
+* restore prior secure messaging when CA or PACE fails ([#633](https://github.com/gmrtd/gmrtd/issues/633)) ([cdfb0ae](https://github.com/gmrtd/gmrtd/commit/cdfb0ae568f61baab018920725b1594c9a581c82))
+
+## [1.11.2](https://github.com/gmrtd/gmrtd/compare/v1.11.1...v1.11.2) (2026-11-27)
+
+
+### Bug Fixes
+
+* keep decrypted chip data out of ISO 9797 unpad errors ([#626](https://github.com/gmrtd/gmrtd/issues/626)) ([2579560](https://github.com/gmrtd/gmrtd/commit/2579560c94d9dfba41b0b4b77368fe1bd5d23c97))
+* reject multi-byte counts and parameter IDs that could wrap ([#628](https://github.com/gmrtd/gmrtd/issues/628)) ([e9b0e04](https://github.com/gmrtd/gmrtd/commit/e9b0e04e7acb7218e098943a313fb65aa647d999))
+
+## [1.11.1](https://github.com/gmrtd/gmrtd/compare/v1.11.0...v1.11.1) (2026-11-27)
+
+
+### Bug Fixes
+
+* verify each CMS signer at its own signing time ([#621](https://github.com/gmrtd/gmrtd/issues/621)) ([293e511](https://github.com/gmrtd/gmrtd/commit/293e511c534433f1c74bc64f2e8c951f2de09f5f))
+
+## [1.11.0](https://github.com/gmrtd/gmrtd/compare/v1.10.3...v1.11.0) (2026-11-26)
+
+
+### Features
+
+* read every ISO 39794 face representation in DG2 ([#616](https://github.com/gmrtd/gmrtd/issues/616)) ([2c713ee](https://github.com/gmrtd/gmrtd/commit/2c713ee14c76351e9d0fc3d047fd55a95963950d))
+
+## [1.10.3](https://github.com/gmrtd/gmrtd/compare/v1.10.2...v1.10.3) (2026-11-26)
+
+
+### Bug Fixes
+
+* correct DO85 framing and short NFC file reads ([#609](https://github.com/gmrtd/gmrtd/issues/609)) ([996954a](https://github.com/gmrtd/gmrtd/commit/996954a9fe8806be0e08cfb6ebda12127c894be6))
+* keep the images from every DG2 biometric template ([#613](https://github.com/gmrtd/gmrtd/issues/613)) ([c78106a](https://github.com/gmrtd/gmrtd/commit/c78106a6cb9c2b6d6d429aa3096a9fa7b66be8b1))
+
+## [1.10.2](https://github.com/gmrtd/gmrtd/compare/v1.10.1...v1.10.2) (2026-11-26)
+
+
+### Bug Fixes
+
+* bound DG11 and DG12 name processing ([#598](https://github.com/gmrtd/gmrtd/issues/598)) ([2379127](https://github.com/gmrtd/gmrtd/commit/237912763191b374f5a74ea98e33b6d3a524cb8b))
+* bound offline CBOR verification inputs ([#604](https://github.com/gmrtd/gmrtd/issues/604)) ([af7b7a2](https://github.com/gmrtd/gmrtd/commit/af7b7a2876345081750fa6f022eef56dcba9aecf))
+* check CardAccess against CardSecurity when DG14 is absent ([#603](https://github.com/gmrtd/gmrtd/issues/603)) ([dbb884f](https://github.com/gmrtd/gmrtd/commit/dbb884fccd5b0fe0c9456ab1679c81ff26eb32d8))
+* omit authenticators from mismatch diagnostics ([#601](https://github.com/gmrtd/gmrtd/issues/601)) ([e4f5dd5](https://github.com/gmrtd/gmrtd/commit/e4f5dd511270da9143d84a343f73b881b5821f8f))
+* reject invalid AA signatures for verifier challenges ([#600](https://github.com/gmrtd/gmrtd/issues/600)) ([8a78a03](https://github.com/gmrtd/gmrtd/commit/8a78a03a8913b7e2af6572720981020a8bb486ed))
+* require EF.CardSecurity for PACE-CAM ([#599](https://github.com/gmrtd/gmrtd/issues/599)) ([75d1af1](https://github.com/gmrtd/gmrtd/commit/75d1af1a4c47edca6593687381d9ab5735648836))
+
+## [1.10.1](https://github.com/gmrtd/gmrtd/compare/v1.10.0...v1.10.1) (2026-11-25)
+
+
+### Bug Fixes
+
+* name the signer cert in CMS signer validation errors ([#597](https://github.com/gmrtd/gmrtd/issues/597)) ([91f5ae3](https://github.com/gmrtd/gmrtd/commit/91f5ae37fec9fdc8fbcf898bcc094357598df4a2))
+* reject duplicate data group numbers in EF.SOD ([#594](https://github.com/gmrtd/gmrtd/issues/594)) ([ccbd6f5](https://github.com/gmrtd/gmrtd/commit/ccbd6f59cf30580bb895dea26fb47f25b8d0e479))
+* require authorized signers for CSCA master lists ([#596](https://github.com/gmrtd/gmrtd/issues/596)) ([e77047c](https://github.com/gmrtd/gmrtd/commit/e77047c52d417a81b74df5d96bcb93991f3add9c))
+* require DG14 security infos for chip authentication evidence ([#592](https://github.com/gmrtd/gmrtd/issues/592)) ([d627e29](https://github.com/gmrtd/gmrtd/commit/d627e294c65bd6a9fe456c3db093398e8bee35ca))
+
+## [1.10.0](https://github.com/gmrtd/gmrtd/compare/v1.9.1...v1.10.0) (2026-11-19)
+
+
+### Features
+
+* **mobile:** add Reader.LastReadError to classify ReadDocument failures ([ff8d275](https://github.com/gmrtd/gmrtd/commit/ff8d275de7838363a27921817fb344eac475a978))
+* **mobile:** add Reader.LastReadError to classify ReadDocument failures ([#586](https://github.com/gmrtd/gmrtd/issues/586)) ([9519a23](https://github.com/gmrtd/gmrtd/commit/9519a2306e66686f79df45c3de1d319b7cd37585))
+
+
+### Bug Fixes
+
+* **reader:** fail closed when BAC fails ([#582](https://github.com/gmrtd/gmrtd/issues/582)) ([eeff067](https://github.com/gmrtd/gmrtd/commit/eeff0673c65b257131c8e287f72f05fad312947c))
+* **reader:** wrap the PACE error in ErrNoSecureMessaging and fix its doc comment ([bc5a8a8](https://github.com/gmrtd/gmrtd/commit/bc5a8a82f03f9050327cc49b4d8fd38c4ccf2b48))
+* **reader:** wrap the PACE error in ErrNoSecureMessaging and fix its doc comment ([#584](https://github.com/gmrtd/gmrtd/issues/584)) ([4d528d3](https://github.com/gmrtd/gmrtd/commit/4d528d3718817ecbb456094e2c5f6a9175988781))
+
 ## [1.9.1](https://github.com/gmrtd/gmrtd/compare/v1.9.0...v1.9.1) (2026-11-16)
 
 
