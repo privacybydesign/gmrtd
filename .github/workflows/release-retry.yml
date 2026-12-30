@@ -16,7 +16,10 @@ name: Release Retry
 # TestReleaseRetryWatchesReleaseWorkflow keeps the two in step), and GitHub always
 # runs the copy of this file on the default branch.
 
-on:
+# zizmor flags every workflow_run trigger. This one is safe: the job checks out
+# no code, runs nothing from the triggering run, and its only step passes the
+# run id, an integer set by GitHub, to the re-run API.
+on: # zizmor: ignore[dangerous-triggers]
   workflow_run:
     workflows: ["Release Please"]
     types: [completed]
